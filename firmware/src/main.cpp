@@ -1,8 +1,59 @@
 /*
  * ================================================================
- * BRAILLE D.O.T.S. — FIRMWARE v7.3 (Supabase Realtime + Voice)
+ * BRAILLE D.O.T.S. — FIRMWARE v7.9 (Supabase Realtime + Voice)
  * File: src/main.cpp
  *
+ * v7.9: - heat-budget cooldown turned OFF (HEAT_BUDGET_ENABLED 0): words are
+ *         never refused and dots never drop for "cooling down". Heat is still
+ *         logged ([HEAT] lines). The 60 s per-word safety timer stays ON.
+ *         Set HEAT_BUDGET_ENABLED 1 to bring the cooldown back.
+ * v7.8: - heat limits extended for 50-60 min classes (they were a safe guess
+ *         that refused words after ~1 min of an alphabet drill on one cell):
+ *         budget 600 s (~13 min of a dot held up nonstop at 76%), coils cool
+ *         as fast as they heat, words come back after ~2 min of cooling, a
+ *         word needs 10 s of budget left. A dot up less than ~57% of the time
+ *         never reaches the limit. Check the solenoids by touch the first
+ *         few times (see HEAT_LIMIT_MS).
+ *       - the LED blinks while the device is cooling down
+ * v7.7: - loop watchdog: if the main loop is stuck for 30 s (buttons and
+ *         words dead), the device restarts by itself, and the monitor prints
+ *         where it was stuck (decoded by the esp32_exception_decoder filter)
+ *       - at boot the monitor says why the last restart happened
+ * v7.6: - Wi-Fi sharing over ESP-NOW: a device with no working network asks
+ *         nearby DOTS devices for theirs before opening the setup page. A
+ *         connected device answers with its Wi-Fi name + password, encrypted
+ *         with SHARE_KEY (put your own 16 characters in include/secrets.h,
+ *         the same on every device). Set up one device, the rest follow.
+ * v7.5: - realtime health: the commands channel join is checked (and retried
+ *         if refused or unanswered), Supabase subscription errors trigger a
+ *         re-join, and a heartbeat with no reply forces a reconnect. A device
+ *         that can't reach Realtime for 60 s (or runs low on memory for
+ *         secure connections) restarts itself while no word is up.
+ *       - failed reconnects retry every 5 s instead of every 1 s, so the
+ *         buttons aren't blocked by back-to-back connection attempts
+ *       - an ANSWER press while the device is busy is no longer silent: if
+ *         it's still held it starts recording; a quick tap gets a "hold the
+ *         button" beep
+ *       - longer, clearer "listening" / "got it" beeps
+ *       - [MEM] line every 60 s (free memory, largest block)
+ * v7.4: - NEXT / BACK page through words longer than 5 letters on the
+ *         device (ported from the v7.1b branch). At either end the same part
+ *         is raised again with an "edge" beep. Paging goes through the heat
+ *         budget and does NOT restart the 60 s safety timer.
+ *       - the dots stay up while the student answers. After grading:
+ *         correct → dots drop (coils rest); wrong / review / upload error →
+ *         dots stay up so the student can try again; no_word or a late
+ *         answer (the teacher already moved on) → dots drop.
+ *       - the heat budget and the 60 s timer keep running during an answer
+ *       - all 3 buttons wired to GND (as in v7.1b)
+ *       - more power: PUNCH_MS 400 (was 250), OE_HOLD 60 = about 76% hold (lowered from 88% for less heat)
+ *       - mashing NEXT/BACK: no server message per press (it flooded Realtime
+ *         and froze the buttons while reconnecting); at either end the part is
+ *         only re-raised if it has been up 2 s
+ *       - louder "wrong" sound (3 falling tones; the old 150 Hz buzz was
+ *         too low for the speaker)
+ *       - a word that would hit the heat limit within 15 s is refused (error
+ *         sound, cooldown) instead of rising and dropping half a second later
  * v7.3: per-device secret (AUDIT 3.4), only when built with DEVICE_SECRET
  *       (firmware/secrets.ini): registers through the register-device
  *       function and sends x-device-secret with every answer
@@ -58,6 +109,10 @@
 #include <Arduino.h>
 #include <WiFi.h>
 #include <WiFiManager.h>
+#include <esp_now.h>   // v7.6: Wi-Fi sharing between DOTS devices
+#include <esp_wifi.h>
+#include <mbedtls/aes.h>
+#include <esp_task_wdt.h> // v7.7: loop watchdog
 #include <WiFiClientSecure.h>
 #include <WebSocketsClient.h>
 #include <ArduinoJson.h>
@@ -98,7 +153,9 @@ size_t recCapacity = 0;    // audio bytes that fit in recBuf
 //   1. the network saved through the setup page
 //   2. WIFI_SSID / WIFI_PASS from secrets.h (optional default)
 //   3. BACKUP_SSID / BACKUP_PASS from secrets.h (optional, e.g. a teacher hotspot)
-//   4. setup page: hotspot "<DEVICE_CODE>-SETUP", password SETUP_AP_PASS
+//   4. v7.6: ask nearby DOTS devices over ESP-NOW (30 s); one that's connected
+//      sends its network, which is then saved like the setup page would
+//   5. setup page: hotspot "<DEVICE_CODE>-SETUP", password SETUP_AP_PASS
 // Hold NEXT + BACK while powering on (3 s) to open the setup page directly.
 #define SETUP_AP_PASS "dots1234"      // min 8 characters
 #define WIFI_TRY_MS 20000UL           // per network
@@ -156,20 +213,25 @@ void publishEvent(const char *eventType, int posIndex, int totalLen); // defined
 // 1 = button connects the pin to GND   (pull-up,   pressed = LOW)
 // 0 = button connects the pin to 3.3V  (pull-down, pressed = HIGH)
 // GND wiring is preferred: stronger internal pull, less noise.
-#define NEXT_TO_GND 0
-#define BACK_TO_GND 0
+#define NEXT_TO_GND 1
+#define BACK_TO_GND 1
 #define ANSWER_TO_GND 1
 
 #define NUM_CELLS 5 // 5x 74HC595 + 5x ULN2803, 6 solenoids each
 
 // ── Timing ───────────────────────────────────────────────────
-#define PUNCH_MS 250 // was 100: longer full-power push
+#define PUNCH_MS 400 // full-power push (v7.3: 250, v7.1b: 100)
 #define HEARTBEAT_MS 25000
+#define HB_REPLY_MS 15000          // heartbeat unanswered this long = dead link → reconnect
+#define CMD_JOIN_TIMEOUT_MS 10000  // commands channel join unanswered → join again
+#define RT_DOWN_RESTART_MS 60000UL // Realtime unreachable this long (no word up) → restart
+#define MIN_TLS_HEAP 24000         // largest free block below this = secure connections fail
+#define MEM_LOG_MS 60000           // [MEM] line
 #define ALIVE_MS 3000     // "I'm alive" to the app (silence for 10 s = offline)
 #define SAFETY_MS 60000UL // firmware-side kill-switch
 
 #define OE_FULL 0
-#define OE_HOLD 60 // was 140: lower number = MORE power (about 75% instead of 45%)
+#define OE_HOLD 60 // hold power: lower number = MORE power. 60 = about 76% (was 30 = 88%; v7.1b: 89 = 65%)
 #define OE_OFF 255
 
 // ── Braille patterns ──────────────────────────────────────────
@@ -215,6 +277,20 @@ bool wsConnected = false;
 bool rtPaused = false;  // socket closed ON PURPOSE (answer upload) — keep the word
 bool rtDropped = false; // connection was LOST (not paused) — play "reconnected" when back
 unsigned long lastHeartbeat = 0;
+
+// v7.5: realtime health
+String cmdJoinRef;                   // ref of the last commands-channel join
+bool cmdReady = false;               // commands channel join confirmed ("ok")
+unsigned long cmdJoinSentAt = 0;
+unsigned long cmdRejoinAt = 0;       // when to join again (0 = not scheduled)
+int cmdRejoinTries = 0;
+bool hbAwaiting = false;             // last heartbeat still waiting for its reply
+unsigned long hbSentAt = 0;
+bool rtForceReconnect = false;       // reconnect from loop() (never inside the event callback)
+unsigned long rtDownSince = 0;       // Realtime unreachable since (0 = connected or paused)
+volatile unsigned long ansIrqAt = 0; // ANSWER press caught by the interrupt (0 = none)
+bool ansIrqBusy = false;             // ...and it happened while loop() was busy (>= 150 ms gap)
+unsigned long lastLoopAt = 0;
 int joinRef = 1;
 String presenceJoinRef = ""; // ref of our presence join → track when it's accepted
 bool presenceReady = false;  // joined → send "alive" signals
@@ -238,6 +314,15 @@ char chunkBuf[6] = "";
 int chunkLen = 0;
 char curWordId[40] = ""; // session_word_id of the word on the display ("" = none)
 
+// ── Whole word (for NEXT / BACK paging on the device) ────────
+#define MAX_WORD 40
+#define PAGE_MIN_MS 300          // NEXT / BACK: at most one page change per 300 ms
+char wordBuf[MAX_WORD + 1] = ""; // A-Z only
+int wordLen = 0;
+int partIdx = 0;   // which 5-letter part is on the cells (0 = first)
+int partCount = 0; // how many parts the word has
+unsigned long lastPageAt = 0;
+
 // ── Heat budget (per coil, builds up across words) ────────────
 // The 60 s timer limits ONE word. This limits words back to back.
 // "Heat" = ms of on-time at full power: punch counts 1.0 per ms, hold
@@ -245,11 +330,21 @@ char curWordId[40] = ""; // session_word_id of the word on the display ("" = non
 // One 60 s word adds about 0.25 + 59.75 × 0.76 ≈ 46 s.
 // Cooling is slower than heating, so 60 s words with 10 s breaks trip the
 // cooldown during the 2nd word (46 − 5 + … ≥ 60).
-#define HEAT_LIMIT_MS 60000UL  // budget before a forced cooldown (tune on the bench)
-#define HEAT_RESUME_MS 10000UL // words allowed again once every coil is below this
-#define COOL_RATE 0.5f         // 1 ms off removes 0.5 ms of "heat" (60 → 10 s takes 100 s)
+// v7.8: was 60 s / 0.5 (refused words after ~1 min of an alphabet drill:
+// dot 1 is in most letters). Now sized for a 50-60 min class:
+//   - a dot held up NONSTOP reaches the limit after ~13 min (at 76% hold)
+//   - a dot up less than ~57% of the time never reaches it
+//   - after a cutoff, words come back after ~2 min of cooling
+// Check: the first few classes, touch the solenoids and pins after the
+// longest stretch. Too hot to keep a finger on (~55 °C+; PLA softens around
+// 60 °C; students touch the pins) = lower HEAT_LIMIT_MS (e.g. 300000).
+#define HEAT_LIMIT_MS 600000UL  // budget before a forced cooldown (10 min of full power)
+#define HEAT_RESUME_MS 480000UL // words allowed again once every coil is below this (~2 min cooling)
+#define COOL_RATE 1.0f          // 1 ms off removes 1 ms of "heat"
 // OE is active LOW, so the outputs are ON for (255 - OE_HOLD) / 255 of the time
 #define HOLD_HEAT_WEIGHT ((255 - OE_HOLD) / 255.0f) // OE_HOLD 60 → 0.76
+// v7.9: 0 = no cooldown at all (heat is only logged). 1 = cooldown as in v7.8.
+#define HEAT_BUDGET_ENABLED 0
 
 uint8_t curPats[NUM_CELLS] = {0}; // what's latched right now
 float coilHeat[NUM_CELLS][6] = {};
@@ -284,6 +379,10 @@ void buttonInit(Button &b)
 }
 
 bool isDown(Button &b) { return digitalRead(b.pin) == PRESSED_LVL(b); }
+
+// v7.5: catches an ANSWER press even while loop() is busy (a reconnect,
+// a sound, a punch), so a quick tap is never silently lost
+void IRAM_ATTR onAnswerIrq() { ansIrqAt = millis(); }
 
 // Returns true exactly once per real press (on the press edge).
 bool buttonPressed(Button &b)
@@ -432,10 +531,13 @@ void playMelody(const Note *notes, size_t count)
 
 // ── The sound set ─────────────────────────────────────────────
 const Note SND_CORRECT[] = {{1047, 90, SINE, false}, {1319, 90, SINE, false}, {1568, 320, SINE, true}};
-const Note SND_WRONG[] = {{150, 380, SQUARE, false}};
+// "wah-wah-wah", falling. (v7.3 used one 150 Hz buzz: too low for the small speaker, barely audible)
+const Note SND_WRONG[] = {{523, 170, SQUARE, false}, {0, 50, SINE, false}, {392, 170, SQUARE, false}, {0, 50, SINE, false}, {294, 380, SQUARE, true}};
 const Note SND_REVIEW[] = {{660, 110, SINE, false}, {0, 70, SINE, false}, {660, 110, SINE, false}};
-const Note SND_REC_ON[] = {{1500, 60, SINE, false}};
-const Note SND_REC_OFF[] = {{800, 60, SINE, false}};
+// v7.5: longer and two-tone, so they're heard over a classroom (were one 60 ms beep each)
+const Note SND_REC_ON[] = {{1200, 90, SINE, false}, {1600, 120, SINE, false}};  // "listening": rising
+const Note SND_REC_OFF[] = {{1000, 90, SINE, false}, {700, 120, SINE, false}};  // "got it": falling
+const Note SND_HOLD[] = {{1000, 70, SINE, false}, {0, 60, SINE, false}, {1000, 70, SINE, false}}; // tapped: hold it while speaking
 const Note SND_NEWWORD[] = {{880, 120, SINE, true}, {1320, 220, SINE, true}};
 const Note SND_ERROR[] = {{250, 120, SQUARE, false}, {0, 80, SINE, false}, {250, 120, SQUARE, false}, {0, 80, SINE, false}, {250, 120, SQUARE, false}};
 const Note SND_READY[] = {{523, 100, SINE, false}, {659, 100, SINE, false}, {784, 220, SINE, true}};
@@ -452,6 +554,9 @@ const Note SND_RESUMED[] = {{523, 150, SINE, false}, {784, 280, SINE, true}};
 const Note SND_FINISHED[] = {{523, 120, SINE, false}, {659, 120, SINE, false}, {784, 120, SINE, false}, {1047, 480, SINE, true}};
 // Wi-Fi setup page is open (teacher must pick a network)
 const Note SND_SETUP[] = {{440, 150, SINE, false}, {660, 150, SINE, false}, {440, 150, SINE, false}, {660, 300, SINE, true}};
+// NEXT / BACK paging
+const Note SND_PAGE[] = {{1200, 50, SINE, false}};                                             // moved to another part
+const Note SND_EDGE[] = {{500, 70, SINE, false}, {0, 50, SINE, false}, {500, 70, SINE, false}}; // already at first / last part
 
 #define PLAY(snd) playMelody(snd, sizeof(snd) / sizeof(snd[0]))
 
@@ -492,6 +597,10 @@ void clearDisplay()
   devState = HOLDING; // stop punch->hold from re-enabling OE
   energized = false;
   curWordId[0] = '\0';
+  wordBuf[0] = '\0';
+  wordLen = 0;
+  partIdx = 0;
+  partCount = 0;
   Serial.println("[SAFETY] All coils OFF");
 }
 
@@ -531,7 +640,7 @@ void thermalTick(unsigned long now)
     Serial.printf("[HEAT] hottest coil %.1f s of %.1f s budget%s\n",
                   maxHeat / 1000.0f, HEAT_LIMIT_MS / 1000.0f, cooling ? " (cooling down)" : "");
   }
-  if (energized && hot)
+  if (HEAT_BUDGET_ENABLED && energized && hot)
   {
     Serial.println("[SAFETY] Heat budget used up - cooling down");
     clearDisplay();
@@ -544,6 +653,32 @@ void thermalTick(unsigned long now)
     cooling = false;
     publishEvent("cooled", 0, 0);
   }
+}
+
+// v7.4: before raising chunkBuf, check that every coil it needs has at least
+// MIN_SHOW_MS of heat budget left. If not, start the cooldown now instead of
+// raising the word and cutting it off half a second later.
+#define MIN_SHOW_MS 10000UL // v7.8: was 15 s
+bool chunkHasHeatRoom()
+{
+  if (!HEAT_BUDGET_ENABLED)
+    return true; // v7.9: cooldown off
+  for (int i = 0; i < chunkLen && i < NUM_CELLS; i++)
+  {
+    uint8_t pat = BRAILLE[chunkBuf[i] - 'A'];
+    for (int d = 0; d < 6; d++)
+      if ((pat & (1 << d)) && coilHeat[i][d] + MIN_SHOW_MS >= HEAT_LIMIT_MS)
+      {
+        Serial.printf("[SAFETY] Cell %d dot %d too hot (%.1f s of %.1f s) - cooling down first\n",
+                      i + 1, d + 1, coilHeat[i][d] / 1000.0f, HEAT_LIMIT_MS / 1000.0f);
+        clearDisplay();
+        cooling = true;
+        publishEvent("thermal_cutoff", 0, 0);
+        PLAY(SND_ERROR);
+        return false;
+      }
+  }
+  return true;
 }
 
 // Show the whole chunk at once: letter i on cell i
@@ -579,6 +714,74 @@ void showChunk()
   stateTimer = millis();
 }
 
+// Coil safety, called from loop() AND from inside the answer upload
+// (which blocks loop() for up to ~40 s): punch → hold, heat budget, 60 s timer.
+// ── Loop watchdog (v7.7) ──────────────────────────────────────
+// If loop() (or a long step inside it) stops for LOOP_WDT_S, the chip
+// restarts and prints a backtrace of where it was stuck. Fed from loop(),
+// coilSafetyTick() (which runs inside the answer upload too) and the Wi-Fi
+// waits. Switched off around the Wi-Fi setup page, which waits for minutes.
+#define LOOP_WDT_S 30
+bool loopWdtOn = false;
+inline void wdtFeed()
+{
+  if (loopWdtOn)
+    esp_task_wdt_reset();
+}
+void loopWdtStart()
+{
+  esp_task_wdt_init(LOOP_WDT_S, true); // already set up by the core: this changes the timeout
+  if (esp_task_wdt_add(NULL) == ESP_OK)
+  {
+    loopWdtOn = true;
+    Serial.printf("[WDT] Loop watchdog on (%d s)\n", LOOP_WDT_S);
+  }
+}
+void loopWdtPause()
+{
+  if (loopWdtOn)
+  {
+    esp_task_wdt_delete(NULL);
+    loopWdtOn = false;
+  }
+}
+
+void coilSafetyTick()
+{
+  wdtFeed();
+
+  // v7.8: LED blinks while cooling down (words are refused until it stops)
+  static bool ledBlinking = false;
+  if (cooling)
+  {
+    digitalWrite(PIN_LED, (millis() / 400) % 2 ? HIGH : LOW);
+    ledBlinking = true;
+  }
+  else if (ledBlinking)
+  {
+    digitalWrite(PIN_LED, chunkLen > 0 ? HIGH : LOW);
+    ledBlinking = false;
+  }
+  unsigned long now = millis();
+
+  // ── Punch → hold ──────────────────────────────────────────
+  if (devState == PUNCHING && now - stateTimer >= PUNCH_MS)
+  {
+    oeHoldPower();
+    devState = HOLDING;
+  }
+
+  // ── Heat budget across words ──────────────────────────────
+  thermalTick(now);
+
+  // ── Firmware kill-switch (backup for app crash) ───────────
+  if (energized && now - energizedAt >= SAFETY_MS)
+  {
+    Serial.println("[SAFETY] 60s firmware timeout");
+    clearDisplay();
+  }
+}
+
 // ═════════════════════════════════════════════════════════════
 // SUPABASE REALTIME — SEND
 // ═════════════════════════════════════════════════════════════
@@ -604,7 +807,10 @@ void joinCommandsChannel()
   JsonDocument msg;
   msg["topic"] = CHAN_COMMANDS;
   msg["event"] = "phx_join";
+  cmdJoinRef = String(joinRef);
   msg["ref"] = String(joinRef++);
+  cmdReady = false;
+  cmdJoinSentAt = millis();
 
   JsonObject cfg = msg["payload"]["config"].to<JsonObject>();
   cfg["broadcast"]["self"] = false;
@@ -712,6 +918,29 @@ void trackPresence(const char *busy = "")
 void sendHeartbeat()
 {
   rtSend("{\"topic\":\"phoenix\",\"event\":\"heartbeat\",\"payload\":{},\"ref\":\"hb\"}");
+}
+
+// v7.5: the commands channel (words from the app) didn't join: try again
+// after 2, 4, 8, 16, 30 s; after 5 tries reconnect the whole socket.
+void scheduleCmdRejoin(const char *why)
+{
+  cmdReady = false;
+  if (cmdRejoinTries >= 5)
+  {
+    Serial.printf("[RT] Commands channel failed 5 times (%s) - reconnecting\n", why);
+    cmdRejoinTries = 0;
+    cmdRejoinAt = 0;
+    rtForceReconnect = true;
+    return;
+  }
+  unsigned long wait = 2000UL << cmdRejoinTries;
+  if (wait > 30000UL)
+    wait = 30000UL;
+  cmdRejoinTries++;
+  cmdRejoinAt = millis() + wait;
+  if (cmdRejoinAt == 0)
+    cmdRejoinAt = 1;
+  Serial.printf("[RT] Commands channel not ready (%s) - joining again in %lu s\n", why, wait / 1000);
 }
 
 void publishEvent(const char *eventType, int posIndex, int totalLen)
@@ -827,6 +1056,33 @@ void handleCommand(JsonDocument &doc)
     return;
   }
 
+  // ── Keep the whole word for NEXT / BACK (A-Z only, up to 40) ──
+  // The app sends payload.word (whole word) and payload.chunk_index (which
+  // 5-letter part this is). If the word doesn't match the chunk, the chunk
+  // alone is the "word" (one part, nothing to page).
+  const char *w = row["payload"]["word"] | "";
+  wordLen = 0;
+  for (int i = 0; w[i] && wordLen < MAX_WORD; i++)
+  {
+    char c = toupper((unsigned char)w[i]);
+    if (c >= 'A' && c <= 'Z')
+      wordBuf[wordLen++] = c;
+  }
+  wordBuf[wordLen] = '\0';
+  partCount = (wordLen + 4) / 5;
+  partIdx = row["payload"]["chunk_index"] | 0;
+  if (partIdx < 0 || partIdx >= partCount ||
+      strncmp(wordBuf + partIdx * 5, chunkBuf, chunkLen) != 0 ||
+      (wordLen - partIdx * 5 < 5 ? wordLen - partIdx * 5 : 5) != chunkLen)
+  {
+    memcpy(wordBuf, chunkBuf, chunkLen + 1);
+    wordLen = chunkLen;
+    partCount = 1;
+    partIdx = 0;
+  }
+  if (partCount > 1)
+    Serial.printf("[CMD] Word '%s': part %d of %d\n", wordBuf, partIdx + 1, partCount);
+
   if (cooling)
   { // heat budget used up: refuse words until the coils have cooled
     Serial.println("[SAFETY] Cooling down - word refused");
@@ -834,6 +1090,9 @@ void handleCommand(JsonDocument &doc)
     PLAY(SND_ERROR);
     return;
   }
+
+  if (!chunkHasHeatRoom())
+    return; // would be cut off within seconds: cool down first
 
   strlcpy(curWordId, row["payload"]["session_word_id"] | "", sizeof(curWordId));
 
@@ -851,6 +1110,12 @@ void onWsEvent(WStype_t type, uint8_t *payload, size_t length)
   case WStype_CONNECTED:
     wsConnected = true;
     rtPaused = false;
+    cmdReady = false;
+    cmdRejoinAt = 0;
+    cmdRejoinTries = 0;
+    hbAwaiting = false;
+    rtDownSince = 0;
+    wsClient.setReconnectInterval(1000); // back to quick reconnects (after an answer upload)
     Serial.println("\n[RT] Connected to Supabase Realtime!");
     {
       static bool firstConnect = true;
@@ -881,6 +1146,11 @@ void onWsEvent(WStype_t type, uint8_t *payload, size_t length)
     bool wasConnected = wsConnected; // reconnect attempts also fire this event
     wsConnected = false;
     presenceReady = false;
+    cmdReady = false;
+    cmdRejoinAt = 0;
+    hbAwaiting = false;
+    if (!wasConnected && !rtPaused)
+      wsClient.setReconnectInterval(5000); // a failed attempt: give the buttons time between tries
     if (rtPaused)
     {
       // Planned pause for an answer upload: keep the word on the display.
@@ -908,6 +1178,7 @@ void onWsEvent(WStype_t type, uint8_t *payload, size_t length)
 
   case WStype_TEXT:
   {
+    hbAwaiting = false; // anything from the server proves the link is alive
 #ifdef DEBUG_LOG
     Serial.printf("← Supabase: %.*s\n", (int)length, (char *)payload);
 #endif
@@ -927,14 +1198,50 @@ void onWsEvent(WStype_t type, uint8_t *payload, size_t length)
     if (strcmp(event, "phx_reply") == 0)
     {
       const char *status = doc["payload"]["status"];
-      Serial.printf("[RT] Join/reply status: %s\n", status ? status : "?");
       const char *ref = doc["ref"] | "";
+      if (strcmp(ref, "hb") == 0)
+      { // heartbeat answered: the link is alive
+        hbAwaiting = false;
+        break;
+      }
+      Serial.printf("[RT] Join/reply status: %s\n", status ? status : "?");
+      if (cmdJoinRef.length() && cmdJoinRef == ref)
+      {
+        if (status && strcmp(status, "ok") == 0)
+        {
+          cmdReady = true;
+          cmdRejoinTries = 0;
+          cmdRejoinAt = 0;
+          Serial.println("[RT] Commands channel ready");
+        }
+        else
+        {
+          const char *why = doc["payload"]["response"]["reason"] | "join refused";
+          scheduleCmdRejoin(why);
+        }
+      }
       if (presenceJoinRef.length() && presenceJoinRef == ref && status && strcmp(status, "ok") == 0)
       {
         trackPresence(); // "I'm online, showing <chunk>"
         presenceReady = true;
         sendAlive();
         lastAlive = millis();
+      }
+      break;
+    }
+
+    // v7.5: Supabase reports a failed database subscription as a "system"
+    // event (status "error"), and a crashed channel as "phx_error"
+    if (strcmp(event, "system") == 0 || strcmp(event, "phx_error") == 0)
+    {
+      const char *topic = doc["topic"] | "";
+      const char *st = doc["payload"]["status"] | "";
+      if (strcmp(topic, CHAN_COMMANDS) == 0 &&
+          (strcmp(event, "phx_error") == 0 || strcmp(st, "error") == 0))
+      {
+        Serial.printf("[RT] Commands channel %s: %s\n", event,
+                      (const char *)(doc["payload"]["message"] | ""));
+        scheduleCmdRejoin(event);
       }
       break;
     }
@@ -1214,11 +1521,13 @@ size_t recordWhileHeld()
   return n * 2;
 }
 
+void finishAnswer(int code, const String &resp); // defined below
+
 void uploadAnswer(size_t dataBytes)
 {
-  String wordId = curWordId; // grab it before clearDisplay() wipes it
+  String wordId = curWordId; // the word being answered
   writeWavHeader(recBuf, dataBytes);
-  clearDisplay(); // answered: don't hold coils while we can't hear the app
+  // v7.4: the dots stay up (hold power) until the answer is graded
 
   // Free the realtime connection's memory for this upload.
   // It reconnects by itself ~1s later (see setReconnectInterval).
@@ -1257,28 +1566,7 @@ void uploadAnswer(size_t dataBytes)
   http.end();
   rtPaused = false; // a later drop is a real drop again
 
-  Serial.printf("[ANS] HTTP %d: %s\n", code, resp.c_str());
-
-  JsonDocument doc;
-  if (code == 200 && !deserializeJson(doc, resp))
-  {
-    const char *result = doc["result"] | "?";
-    const char *heard = doc["transcript"] | "";
-    Serial.printf("[ANS] >>> %s  (heard: \"%s\")\n", result, heard);
-
-    if (strcmp(result, "correct") == 0)
-      PLAY(SND_CORRECT);
-    else if (strcmp(result, "wrong") == 0)
-      PLAY(SND_WRONG);
-    else if (strcmp(result, "review") == 0)
-      PLAY(SND_REVIEW);
-    else
-      PLAY(SND_ERROR); // e.g. "no_word"
-  }
-  else
-  {
-    PLAY(SND_ERROR); // upload / network / server problem
-  }
+  finishAnswer(code, resp);
 }
 
 // One HTTP "chunk" (Transfer-Encoding: chunked)
@@ -1318,6 +1606,7 @@ bool readLine(WiFiClientSecure &c, String &line, unsigned long deadline)
     }
     if (!c.connected())
       return line.length() > 0;
+    coilSafetyTick(); // waiting for the grade can take a while
     delay(2);
   }
   return false;
@@ -1359,7 +1648,10 @@ int readResponse(WiFiClientSecure &c, String &body, unsigned long timeoutMs)
       else if (!c.connected())
         break;
       else
+      {
+        coilSafetyTick();
         delay(2);
+      }
     }
   };
 
@@ -1381,7 +1673,13 @@ int readResponse(WiFiClientSecure &c, String &body, unsigned long timeoutMs)
   return code;
 }
 
-void playResult(int code, const String &resp)
+// After grading: play the result and decide what the dots do (v7.4).
+//   correct            → dots drop (coils rest)
+//   no_word / late     → dots drop (nothing to answer / teacher moved on)
+//   wrong / review     → dots stay up, the student can try again
+//   upload/server fail → dots stay up, the student can try again
+// The heat budget and the 60 s timer may already have dropped them.
+void finishAnswer(int code, const String &resp)
 {
   Serial.printf("[ANS] HTTP %d: %s\n", code, resp.c_str());
   JsonDocument doc;
@@ -1389,24 +1687,46 @@ void playResult(int code, const String &resp)
   {
     const char *result = doc["result"] | "?";
     const char *heard = doc["transcript"] | "";
-    Serial.printf("[ANS] >>> %s  (heard: \"%s\")\n", result, heard);
+    bool late = doc["late"] | false;
+    Serial.printf("[ANS] >>> %s%s  (heard: \"%s\")\n", result, late ? " (late)" : "", heard);
+
     if (strcmp(result, "correct") == 0)
+    {
+      if (chunkLen > 0)
+      {
+        Serial.println("[ANS] Correct - dots down, coils rest");
+        clearDisplay();
+      }
       PLAY(SND_CORRECT);
-    else if (strcmp(result, "wrong") == 0)
+      return;
+    }
+    if (strcmp(result, "wrong") == 0)
       PLAY(SND_WRONG);
     else if (strcmp(result, "review") == 0)
       PLAY(SND_REVIEW);
     else
       PLAY(SND_ERROR); // e.g. "no_word"
+
+    if (chunkLen > 0 && (late || strcmp(result, "no_word") == 0))
+    {
+      Serial.println("[ANS] Word is no longer active - dots down");
+      clearDisplay();
+    }
+    else if (chunkLen > 0)
+      Serial.println("[ANS] Not correct - dots stay up, try again");
   }
   else
+  {
     PLAY(SND_ERROR); // upload / network / server problem
+    if (chunkLen > 0)
+      Serial.println("[ANS] Upload failed - dots stay up, try again");
+  }
 }
 
 // Hold ANSWER → record and upload at the same time → grade.
 void streamAnswer()
 {
-  String wordId = curWordId; // grab it before clearDisplay() wipes it
+  String wordId = curWordId; // the word being answered
   PLAY(SND_REC_ON);          // "I'm listening" — speak after the beep
 
   ringOverflow = false;
@@ -1437,9 +1757,9 @@ void streamAnswer()
     return released;
   };
 
-  // Answered: drop the dots, since commands can't reach us while offline.
-  // The teacher re-sends the word if the student needs to feel it again.
-  clearDisplay();
+  // v7.4: the dots stay up (hold power) while the student answers. Commands
+  // can't reach us during the upload, so coilSafetyTick() keeps the heat
+  // budget and the 60 s timer running in here; finishAnswer() decides after.
 
   // Tell the app we're going quiet on purpose, then free the realtime
   // connection's memory for the upload (it reconnects by itself).
@@ -1476,6 +1796,7 @@ void streamAnswer()
   bool hitLimit = false;
   while (true)
   {
+    coilSafetyTick();
     if (micOn && (checkRelease() || millis() - t0 >= (unsigned long)MAX_ANSWER_SEC * 1000))
     {
       hitLimit = !released;
@@ -1540,7 +1861,7 @@ void streamAnswer()
   int code = readResponse(client, resp, 25000);
   client.stop();
   rtPaused = false;
-  playResult(code, resp);
+  finishAnswer(code, resp);
 }
 
 void handleAnswerButton()
@@ -1583,6 +1904,8 @@ void handleAnswerButton()
 #endif
   waitForRelease(btnAnswer);
   btnAnswer.stable = btnAnswer.raw = RELEASED_LVL(btnAnswer); // re-arm cleanly
+  ansIrqAt = 0; // presses (and bounces) during the answer are done with
+  ansIrqBusy = false;
 }
 
 // ═════════════════════════════════════════════════════════════
@@ -1594,6 +1917,7 @@ bool waitForWiFi(unsigned long ms)
   unsigned long t0 = millis();
   while (WiFi.status() != WL_CONNECTED && millis() - t0 < ms)
   {
+    wdtFeed();
     delay(250);
     Serial.print(".");
   }
@@ -1612,6 +1936,243 @@ bool tryNetwork(const char *ssid, const char *pass)
   if (!ok)
     WiFi.disconnect();
   return ok;
+}
+
+// ── Wi-Fi sharing over ESP-NOW (v7.6) ─────────────────────────
+// Asker (no working network): sweeps channels 1-13 broadcasting "DOTQ".
+// Giver (connected): answers "DOTA" with its network, AES-128-CTR encrypted
+// with SHARE_KEY, sent only to the asker. ESP-NOW is only used for this
+// hand-over; everything else still goes over Wi-Fi to Supabase.
+#ifndef SHARE_KEY
+#define SHARE_KEY "BrailleDOTS-2026" // 16 characters. Override in include/secrets.h (same on every device)
+#endif
+#define WIFI_SHARING 1             // 0 = never ask / never give
+#define SHARE_ASK_MS 30000UL       // how long an asker keeps asking
+#define SHARE_CH_WAIT_MS 150       // wait for an answer on each channel
+#define SHARE_GIVE_GAP_MS 2000     // a giver answers at most once per 2 s
+
+struct __attribute__((packed)) ShareReq
+{
+  char magic[4]; // "DOTQ"
+  uint8_t ver;
+  char code[12]; // asker's DEVICE_CODE (for the log)
+  uint32_t nonce;
+};
+struct __attribute__((packed)) ShareResp
+{
+  char magic[4]; // "DOTA"
+  uint8_t ver;
+  char code[12]; // giver's DEVICE_CODE
+  uint32_t nonce; // the asker's nonce
+  uint8_t iv[16];
+  uint8_t data[4 + 33 + 65]; // encrypted: "DOTS" + ssid[33] + pass[65]
+};
+
+const uint8_t SHARE_BCAST[6] = {0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF};
+const Note SND_SHARE_ASK[] = {{880, 80, SINE, false}, {0, 60, SINE, false}, {1320, 80, SINE, false}};
+
+volatile bool shareReqPending = false; // giver: a request is waiting for loop()
+uint8_t shareReqMac[6];
+uint32_t shareReqNonce = 0;
+char shareReqCode[13] = "";
+volatile bool shareGotCreds = false; // asker: an answer arrived
+uint32_t shareMyNonce = 0;
+char shareSsid[33] = "";
+char sharePass[65] = "";
+bool shareReady = false;
+unsigned long lastShareAt = 0;
+
+void shareCrypt(const uint8_t iv[16], const uint8_t *in, uint8_t *out, size_t n)
+{
+  uint8_t key[16] = {0};
+  const char *k = SHARE_KEY;
+  for (int i = 0; i < 16 && k[i]; i++)
+    key[i] = (uint8_t)k[i];
+  mbedtls_aes_context ctx;
+  mbedtls_aes_init(&ctx);
+  mbedtls_aes_setkey_enc(&ctx, key, 128);
+  uint8_t ctr[16], block[16];
+  memcpy(ctr, iv, 16);
+  size_t off = 0;
+  mbedtls_aes_crypt_ctr(&ctx, n, &off, ctr, block, in, out); // CTR: same call decrypts
+  mbedtls_aes_free(&ctx);
+}
+
+// Runs in the Wi-Fi task: copy what's needed, do the rest in loop()
+void onShareRecv(const uint8_t *mac, const uint8_t *data, int len)
+{
+  if (len == (int)sizeof(ShareReq) && memcmp(data, "DOTQ", 4) == 0)
+  {
+    if (shareReqPending)
+      return;
+    const ShareReq *q = (const ShareReq *)data;
+    memcpy(shareReqMac, mac, 6);
+    shareReqNonce = q->nonce;
+    memcpy(shareReqCode, q->code, 12);
+    shareReqCode[12] = '\0';
+    shareReqPending = true;
+  }
+  else if (len == (int)sizeof(ShareResp) && memcmp(data, "DOTA", 4) == 0 && !shareGotCreds)
+  {
+    const ShareResp *a = (const ShareResp *)data;
+    if (a->nonce != shareMyNonce)
+      return; // an answer to someone else
+    uint8_t plain[sizeof(a->data)];
+    shareCrypt(a->iv, a->data, plain, sizeof(plain));
+    if (memcmp(plain, "DOTS", 4) != 0)
+      return; // different SHARE_KEY
+    memcpy(shareSsid, plain + 4, 33);
+    shareSsid[32] = '\0';
+    memcpy(sharePass, plain + 37, 65);
+    sharePass[64] = '\0';
+    memset(plain, 0, sizeof(plain));
+    if (shareSsid[0])
+      shareGotCreds = true;
+  }
+}
+
+// Giver: start listening once connected (called at the end of connectWiFi)
+void shareBegin()
+{
+#if WIFI_SHARING
+  esp_now_deinit();
+  if (esp_now_init() != ESP_OK)
+  {
+    Serial.println("[SHARE] ESP-NOW didn't start - sharing off");
+    shareReady = false;
+    return;
+  }
+  esp_now_register_recv_cb(onShareRecv);
+  WiFi.setSleep(false); // with modem sleep on, requests can be missed
+  shareReady = true;
+  Serial.println("[SHARE] Ready to share this Wi-Fi with nearby DOTS devices");
+#endif
+}
+
+// Giver: answer a waiting request (from loop())
+void shareTick()
+{
+  if (!shareReqPending)
+    return;
+  if (!shareReady || WiFi.status() != WL_CONNECTED || millis() - lastShareAt < SHARE_GIVE_GAP_MS)
+  {
+    shareReqPending = false;
+    return;
+  }
+  lastShareAt = millis();
+
+  ShareResp a;
+  memset(&a, 0, sizeof(a));
+  memcpy(a.magic, "DOTA", 4);
+  a.ver = 1;
+  strncpy(a.code, DEVICE_CODE, sizeof(a.code));
+  a.nonce = shareReqNonce;
+  for (int i = 0; i < 16; i += 4)
+  {
+    uint32_t r = esp_random();
+    memcpy(a.iv + i, &r, 4);
+  }
+  uint8_t plain[sizeof(a.data)];
+  memset(plain, 0, sizeof(plain));
+  memcpy(plain, "DOTS", 4);
+  String ssid = WiFi.SSID();
+  String pass = WiFi.psk();
+  strncpy((char *)plain + 4, ssid.c_str(), 32);
+  strncpy((char *)plain + 37, pass.c_str(), 64);
+  shareCrypt(a.iv, plain, a.data, sizeof(plain));
+  memset(plain, 0, sizeof(plain));
+
+  esp_now_peer_info_t peer;
+  memset(&peer, 0, sizeof(peer));
+  memcpy(peer.peer_addr, shareReqMac, 6);
+  peer.channel = 0; // the channel we're on (the router's)
+  peer.ifidx = WIFI_IF_STA;
+  peer.encrypt = false;
+  if (!esp_now_is_peer_exist(shareReqMac))
+    esp_now_add_peer(&peer);
+  esp_err_t e = esp_now_send(shareReqMac, (const uint8_t *)&a, sizeof(a));
+  delay(30); // let it go out before removing the peer
+  esp_now_del_peer(shareReqMac);
+  Serial.printf("[SHARE] Sent Wi-Fi '%s' to %s (%s)\n", ssid.c_str(),
+                shareReqCode[0] ? shareReqCode : "a DOTS device", e == ESP_OK ? "ok" : "send failed");
+  shareReqPending = false;
+}
+
+// Asker: try to get a network from a nearby DOTS device. Saves it on success.
+bool askNeighbours()
+{
+#if WIFI_SHARING
+  Serial.printf("[SHARE] Asking nearby DOTS devices for their Wi-Fi (up to %lu s)...\n",
+                SHARE_ASK_MS / 1000);
+  PLAY(SND_SHARE_ASK);
+  WiFi.persistent(false);
+  WiFi.disconnect();
+  delay(100);
+  esp_now_deinit();
+  if (esp_now_init() != ESP_OK)
+  {
+    Serial.println("[SHARE] ESP-NOW didn't start");
+    WiFi.persistent(true);
+    return false;
+  }
+  esp_now_register_recv_cb(onShareRecv);
+  esp_now_peer_info_t peer;
+  memset(&peer, 0, sizeof(peer));
+  memcpy(peer.peer_addr, SHARE_BCAST, 6);
+  peer.channel = 0; // whichever channel we've switched to
+  peer.ifidx = WIFI_IF_STA;
+  peer.encrypt = false;
+  esp_now_add_peer(&peer);
+
+  shareGotCreds = false;
+  shareMyNonce = esp_random();
+  ShareReq q;
+  memset(&q, 0, sizeof(q));
+  memcpy(q.magic, "DOTQ", 4);
+  q.ver = 1;
+  strncpy(q.code, DEVICE_CODE, sizeof(q.code));
+  q.nonce = shareMyNonce;
+
+  unsigned long t0 = millis();
+  while (!shareGotCreds && millis() - t0 < SHARE_ASK_MS)
+  {
+    for (uint8_t ch = 1; ch <= 13 && !shareGotCreds; ch++)
+    {
+      esp_wifi_set_promiscuous(true);
+      esp_wifi_set_channel(ch, WIFI_SECOND_CHAN_NONE);
+      esp_wifi_set_promiscuous(false);
+      esp_now_send(SHARE_BCAST, (const uint8_t *)&q, sizeof(q));
+      unsigned long w = millis();
+      while (!shareGotCreds && millis() - w < SHARE_CH_WAIT_MS)
+        delay(5);
+      wdtFeed();
+    }
+    Serial.print(".");
+  }
+  Serial.println();
+  esp_now_del_peer(SHARE_BCAST);
+  esp_now_deinit();
+
+  if (!shareGotCreds)
+  {
+    Serial.println("[SHARE] No DOTS device answered");
+    WiFi.persistent(true);
+    return false;
+  }
+  Serial.printf("[SHARE] Got Wi-Fi '%s' from a nearby DOTS device - joining", shareSsid);
+  WiFi.persistent(true); // save it, like the setup page does
+  WiFi.begin(shareSsid, sharePass);
+  memset(sharePass, 0, sizeof(sharePass));
+  bool ok = waitForWiFi(WIFI_TRY_MS);
+  if (!ok)
+  {
+    Serial.println("[SHARE] Couldn't join it");
+    WiFi.disconnect();
+  }
+  return ok;
+#else
+  return false;
+#endif
 }
 
 // NEXT + BACK held together for 3 s at power-on → open the setup page
@@ -1661,6 +2222,8 @@ void connectWiFi(bool openSetup)
       if (tryNetwork(BACKUP_SSID, BACKUP_PASS))
         break;
 #endif
+      if (askNeighbours()) // v7.6: a nearby DOTS device shares its Wi-Fi
+        break;
     }
     openSetup = false;
 
@@ -1670,12 +2233,18 @@ void connectWiFi(bool openSetup)
                   apName, SETUP_AP_PASS, PORTAL_TIMEOUT_S / 60);
     PLAY(SND_SETUP);
     WiFi.persistent(true);
-    if (wm.startConfigPortal(apName, SETUP_AP_PASS))
+    bool wdtWasOn = loopWdtOn;
+    loopWdtPause(); // the setup page waits up to 5 min
+    bool portalOk = wm.startConfigPortal(apName, SETUP_AP_PASS);
+    if (wdtWasOn)
+      loopWdtStart();
+    if (portalOk)
       break; // connected and saved
     Serial.println("[WiFi] Setup page timed out — trying the known networks again");
   }
   Serial.printf("[WiFi] Connected to '%s'! IP: %s\n", WiFi.SSID().c_str(),
                 WiFi.localIP().toString().c_str());
+  shareBegin(); // v7.6: now this device can give its Wi-Fi to others
 }
 
 // ═════════════════════════════════════════════════════════════
@@ -1695,12 +2264,25 @@ void setup()
 
   Serial.begin(115200);
   delay(500);
-  Serial.println("\n=== BRAILLE D.O.T.S. v7.3 (voice + sound) — Supabase Realtime ===");
+  Serial.println("\n=== BRAILLE D.O.T.S. v7.9 (voice + sound) — Supabase Realtime ===");
+  {
+    esp_reset_reason_t why = esp_reset_reason();
+    const char *txt = why == ESP_RST_POWERON  ? "power on"
+                      : why == ESP_RST_SW       ? "restarted by the firmware"
+                      : why == ESP_RST_PANIC    ? "CRASH (see the backtrace above, if the monitor was open)"
+                      : why == ESP_RST_TASK_WDT ? "WATCHDOG: the loop was stuck for 30 s"
+                      : why == ESP_RST_INT_WDT  ? "WATCHDOG (interrupt)"
+                      : why == ESP_RST_BROWNOUT ? "BROWNOUT: the power dipped (check the supply / USB)"
+                      : why == ESP_RST_EXT      ? "reset button"
+                                                : "other";
+    Serial.printf("[BOOT] Last restart: %s (code %d)\n", txt, (int)why);
+  }
 
   pinMode(PIN_LED, OUTPUT);
   buttonInit(btnNext);
   buttonInit(btnBack);
   buttonInit(btnAnswer);
+  attachInterrupt(digitalPinToInterrupt(BTN_ANSWER), onAnswerIrq, ANSWER_TO_GND ? FALLING : RISING);
 
   allCoilsOff();
   delay(200);
@@ -1757,16 +2339,93 @@ void setup()
                 isDown(btnBack) ? "PRESSED" : "released",
                 isDown(btnAnswer) ? "PRESSED" : "released");
   Serial.println("[CMD] Waiting for commands...\n");
+  loopWdtStart();
 }
 
 // ═════════════════════════════════════════════════════════════
 // LOOP
 // ═════════════════════════════════════════════════════════════
 
+// ── NEXT / BACK: page through the stored word, 5 letters at a time ──
+// Ported from v7.1b, with the v7.4 safety rules:
+//   - does NOT restart the 60 s safety timer (the word's 60 s keep counting)
+//   - refused while the heat budget is cooling down
+//   - at most one page change per PAGE_MIN_MS (button mashing)
+bool showPart(int idx)
+{
+  partIdx = idx;
+  chunkLen = 0;
+  for (int i = idx * 5; i < wordLen && chunkLen < 5; i++)
+    chunkBuf[chunkLen++] = wordBuf[i];
+  chunkBuf[chunkLen] = '\0';
+  if (!chunkHasHeatRoom())
+    return false; // too hot: display cleared, cooling down
+  showChunk(); // punch counts in the heat budget like any other raise
+  return true;
+}
+
+void pageWord(int dir) // +1 = NEXT, -1 = BACK
+{
+  unsigned long now = millis();
+  if (now - lastPageAt < PAGE_MIN_MS)
+    return; // too fast: ignore quietly
+  lastPageAt = now;
+
+  if (cooling)
+  {
+    Serial.println("[BTN] Cooling down - paging refused");
+    PLAY(SND_ERROR);
+    return;
+  }
+  if (wordLen == 0 || chunkLen == 0 || !energized)
+  {
+    Serial.println("[BTN] No word on the display");
+    PLAY(SND_ERROR);
+    return;
+  }
+  int target = partIdx + dir;
+  if (target < 0 || target >= partCount)
+  {
+    PLAY(SND_EDGE); // already at the first / last part
+    // Re-raise (handy if a pin dropped), but not when NEXT/BACK is being
+    // mashed: every re-raise is another full-power punch on all its dots.
+    if (millis() - stateTimer >= 2000)
+    {
+      Serial.printf("[WORD] %s part - showing part %d/%d again\n",
+                    dir > 0 ? "Last" : "First", partIdx + 1, partCount);
+      showPart(partIdx);
+    }
+    return; // nothing changed: don't message the app
+  }
+
+  Serial.printf("[WORD] Part %d/%d: '%.5s'\n", target + 1, partCount, wordBuf + target * 5);
+  PLAY(SND_PAGE);
+  if (!showPart(target))
+    return;
+  // Only a real page change goes to the app log. A message for every press
+  // (even ignored ones) flooded Realtime, which dropped the connection and
+  // froze the buttons for a few seconds while the ESP32 reconnected.
+  publishEvent(dir > 0 ? "chunk_end" : "chunk_start", partIdx, chunkLen);
+  // No trackPresence() here: the app treats a presence update as a rejoin
+  // and would re-send part 1. The 3 s "alive" signal already says what's showing.
+}
+
 void loop()
 {
-  wsClient.loop();
+  unsigned long loopStart = millis();
+  wdtFeed();
+  wsClient.loop(); // can block for seconds while (re)connecting
   unsigned long now = millis();
+
+  // v7.5: was an ANSWER press caught by the interrupt during a busy stretch?
+  // (Only then does a quick tap get the "hold it" beep: a lone spike from
+  // the coils switching, with the loop running normally, is ignored.)
+  {
+    unsigned long irq = ansIrqAt;
+    if (irq && !ansIrqBusy && lastLoopAt && (long)(irq - lastLoopAt) >= 0 && now - lastLoopAt >= 150)
+      ansIrqBusy = true;
+  }
+  lastLoopAt = loopStart;
 
   // ── Wi-Fi watchdog: lost for 2 min → restart (clean reconnect / setup) ──
   static unsigned long wifiLostAt = 0;
@@ -1798,46 +2457,109 @@ void loop()
     lastAlive = now;
   }
 
-  // ── Heartbeat ─────────────────────────────────────────────
+  // ── Heartbeat (v7.5: an unanswered one means a dead link) ─
   if (wsConnected && now - lastHeartbeat >= HEARTBEAT_MS)
   {
     sendHeartbeat();
+    hbAwaiting = true;
+    hbSentAt = now;
     lastHeartbeat = now;
+  }
+  if (wsConnected && hbAwaiting && now - hbSentAt >= HB_REPLY_MS)
+  {
+    Serial.println("[RT] No reply to the heartbeat - reconnecting");
+    hbAwaiting = false;
+    rtForceReconnect = true;
+  }
+
+  // ── Commands channel: joined and confirmed? (v7.5) ────────
+  if (wsConnected && !cmdReady && !cmdRejoinAt && cmdJoinSentAt &&
+      now - cmdJoinSentAt >= CMD_JOIN_TIMEOUT_MS)
+    scheduleCmdRejoin("no reply to the join");
+  if (wsConnected && cmdRejoinAt && (long)(now - cmdRejoinAt) >= 0)
+  {
+    cmdRejoinAt = 0;
+    Serial.println("[RT] Joining the commands channel again");
+    joinCommandsChannel();
+  }
+  if (rtForceReconnect)
+  {
+    rtForceReconnect = false;
+    wsClient.disconnect(); // real drop: the display clears, it reconnects by itself
+  }
+
+  // ── Realtime unreachable for 60 s → restart while idle (v7.5) ─
+  if (!wsConnected && !rtPaused && WiFi.status() == WL_CONNECTED)
+  {
+    if (!rtDownSince)
+      rtDownSince = now;
+    else if (now - rtDownSince >= RT_DOWN_RESTART_MS && chunkLen == 0 && !energized)
+    {
+      Serial.printf("[RT] Can't reach Realtime for %lu s (largest block %u) - restarting\n",
+                    (now - rtDownSince) / 1000, (unsigned)ESP.getMaxAllocHeap());
+      delay(100);
+      ESP.restart();
+    }
+  }
+  else
+    rtDownSince = 0;
+
+  // ── Memory (v7.5) ──────────────────────────────────────────
+  static unsigned long lastMemLog = 0;
+  if (now - lastMemLog >= MEM_LOG_MS)
+  {
+    lastMemLog = now;
+    uint32_t big = ESP.getMaxAllocHeap();
+    Serial.printf("[MEM] free %u, largest block %u%s\n", (unsigned)ESP.getFreeHeap(), (unsigned)big,
+                  big < MIN_TLS_HEAP ? "  <-- too low for secure connections" : "");
+    if (big < MIN_TLS_HEAP && chunkLen == 0 && !energized && !wsConnected)
+    {
+      Serial.println("[MEM] Memory too fragmented to reconnect - restarting while idle");
+      delay(100);
+      ESP.restart();
+    }
   }
 
   // ── Buttons (debounced, one action per press) ─────────────
-  // Whole chunk is on the cells, so NEXT/BACK ask the app for the
-  // next/previous chunk instead of stepping letters.
+  // NEXT / BACK page through the word on the device (app only logs it)
   if (buttonPressed(btnNext))
   {
     Serial.println("[BTN] NEXT");
-    publishEvent("chunk_end", 0, chunkLen);
+    pageWord(+1);
   }
   if (buttonPressed(btnBack))
   {
     Serial.println("[BTN] BACK");
-    publishEvent("chunk_start", 0, chunkLen);
+    pageWord(-1);
   }
-  if (buttonPressed(btnAnswer))
+  bool answerNow = buttonPressed(btnAnswer);
+  if (!answerNow && ansIrqAt && millis() - ansIrqAt >= BTN_STABLE_MS)
+  { // v7.5: the interrupt saw a press that the loop missed while busy
+    if (isDown(btnAnswer))
+    {
+      Serial.println("[BTN] ANSWER (caught while busy)");
+      btnAnswer.stable = btnAnswer.raw = digitalRead(btnAnswer.pin);
+      answerNow = true;
+    }
+    else if (ansIrqBusy && millis() - ansIrqAt < 3000)
+    {
+      Serial.println("[BTN] ANSWER tapped while busy - hold it while speaking");
+      PLAY(SND_HOLD);
+    }
+    ansIrqAt = 0;
+    ansIrqBusy = false;
+  }
+  if (answerNow)
   {
     Serial.println("[BTN] ANSWER");
+    ansIrqAt = 0;
+    ansIrqBusy = false;
     handleAnswerButton();
   }
 
-  // ── Punch → hold ──────────────────────────────────────────
-  if (devState == PUNCHING && now - stateTimer >= PUNCH_MS)
-  {
-    oeHoldPower();
-    devState = HOLDING;
-  }
+  // ── Wi-Fi sharing: answer a nearby device asking (v7.6) ───
+  shareTick();
 
-  // ── Heat budget across words ──────────────────────────────
-  thermalTick(now);
-
-  // ── Firmware kill-switch (backup for app crash) ───────────
-  if (energized && now - energizedAt >= SAFETY_MS)
-  {
-    Serial.println("[SAFETY] 60s firmware timeout");
-    clearDisplay();
-  }
+  // ── Punch → hold, heat budget, 60 s timer ─────────────────
+  coilSafetyTick();
 }
