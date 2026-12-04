@@ -1499,3 +1499,24 @@ T2 adds `BANANA` and also `CAT`; T1 also has `CAT` (or add it).
     ```
     **Expect:** only T2's own words and
     words with no owner. Reactivate T2.
+
+### R7 Offline "Clear Display" reaches the device (JS only)
+Fix for: Clear Display pressed with the phone offline during a running
+session never reached the device after reconnecting. Now a failed clear is
+sent again when the phone is back online (any session status), a word sent
+after it cancels it, and words are still never re-sent. Unit tests:
+`cd mobile && npm test`. One student with a paired, powered device.
+1. **Do (A):** Live session → send a word (dots up) → phone Wi-Fi **off** →
+   **Clear Display (Finish Word)** → Wi-Fi **on**.
+   **Expect:** the screen goes back to the word input right away and a toast
+   "You're offline — The device will be cleared when the phone reconnects
+   (the device also clears itself after 60 seconds)". After Wi-Fi is back,
+   the dots drop within a few seconds. Admin → Logs: `device_clear_resent`.
+2. **Do (B):** same as 1, but wait **60 s** offline before Wi-Fi on.
+   **Expect:** the dots drop at the firmware's 60 s cutoff; reconnecting
+   doesn't raise anything.
+3. **Do (C):** Wi-Fi off → Clear → Wi-Fi on → send a **new** word.
+   **Expect:** the new word stays up (no late clear wipes it).
+4. **Do:** Timed session → Wi-Fi off while a word is up → wait for the word
+   to end (or tap pause) → Wi-Fi on.
+   **Expect:** the dots drop after reconnecting; no word is sent by itself.

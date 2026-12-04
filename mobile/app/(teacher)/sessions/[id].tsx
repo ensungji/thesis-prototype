@@ -26,6 +26,14 @@ import { supabase } from "../../../lib/supabase";
 import { updateOrQueue, insertOrQueue, newId, subscribeRefused } from "../../../lib/outbox";
 import { logEvent } from "../../../lib/logger";
 import { isOnline, subscribeOnline } from "../../../lib/network";
+import {
+  newClearRetryState,
+  beginClear,
+  noteClearResult,
+  noteWordSent,
+  resendFailedClear,
+  shouldRetrySoon,
+} from "../../../lib/clear-retry";
 import { isMaintenanceError, useMaintenance } from "../../../lib/maintenance";
 import { onDevicePresence, type PresenceEvent } from "../../../lib/device-presence";
 import { colors as C, fonts } from "../../../lib/theme";
@@ -548,7 +556,9 @@ export default function SessionDetail() {
   const appStateRef      = useRef(AppState.currentState);
   const sessionStatusRef = useRef<string | null>(null);
   const clearDevicesRef = useRef<(commandType?: string) => Promise<void>>(async () => {});
-  const clearFailedRef = useRef(false); // last clear didn't reach the server
+  // A clear that didn't reach the server is sent again later (lib/clear-retry.ts)
+  const clearRetryRef = useRef(newClearRetryState());
+  const clearRetryTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   // Latest chunk state for callbacks that outlive a render
   const chunksRef = useRef<string[]>([]);
@@ -634,6 +644,8 @@ export default function SessionDetail() {
             session_id: id ?? null,
             device_id: e.deviceId,
           });
+        } else {
+          noteWordSent(clearRetryRef.current); // the word is newer than any failed clear
         }
       });
     setDeviceToast({
@@ -690,15 +702,48 @@ export default function SessionDetail() {
 
   // ── Back online: re-send a clear that failed while offline ─────────────────
   // A late clear is always safe (a late WORD is not, so words are never re-sent).
-  useEffect(
-    () =>
-      subscribeOnline((online) => {
-        if (online && clearFailedRef.current && sessionStatusRef.current !== "in_progress") {
-          clearDevicesRef.current();
-        }
-      }),
-    []
-  );
+  // Any status, also during a running Live / Timed / Activity session. A word
+  // that reached the server after the failed clear cancels it (noteWordSent).
+  const resendClearRef = useRef<(trigger: "online" | "retry", online: boolean) => void>(() => {});
+  resendClearRef.current = (trigger, online) => {
+    resendFailedClear(clearRetryRef.current, online, async () => {
+      logEvent(
+        "info",
+        "device_clear_resent",
+        trigger === "online"
+          ? "Display clear re-sent: phone back online"
+          : "Display clear re-sent: quick retry",
+        { session_id: id ?? null, meta: { trigger, session_status: sessionStatusRef.current } }
+      );
+      await clearDevicesRef.current();
+    });
+  };
+  useEffect(() => {
+    const stop = subscribeOnline((online) => {
+      if (online) resendClearRef.current("online", true);
+    });
+    return () => {
+      stop();
+      if (clearRetryTimerRef.current) {
+        clearTimeout(clearRetryTimerRef.current);
+        clearRetryTimerRef.current = null;
+      }
+    };
+  }, []);
+
+  // Wi-Fi can drop and come back before the network check says "offline"
+  // (it waits for a few failed pings), and then no "back online" event comes.
+  // So while the phone still looks online, try again a few times, 5 s apart.
+  function scheduleQuickClearRetry() {
+    if (clearRetryTimerRef.current) return;
+    if (!shouldRetrySoon(clearRetryRef.current, isOnline())) return;
+    clearRetryTimerRef.current = setTimeout(() => {
+      clearRetryTimerRef.current = null;
+      if (!shouldRetrySoon(clearRetryRef.current, isOnline())) return;
+      clearRetryRef.current.quickTries += 1;
+      resendClearRef.current("retry", true);
+    }, 5000);
+  }
 
   // ── Delete session modal ────────────────────────────────────────────────────
   const [deleteSessionModal, setDeleteSessionModal] = useState(false);
@@ -1356,13 +1401,15 @@ export default function SessionDetail() {
         total_chunks: 1,
       },
     }));
+    const seq = beginClear(clearRetryRef.current);
     const { error } = await supabase.from("device_commands").insert(commands);
-    clearFailedRef.current = !!error;
+    noteClearResult(clearRetryRef.current, !error, seq);
     if (error) {
       logEvent("error", "device_command_failed", `Could not clear devices (${commandType}): ${error.message}`, {
         session_id: id ?? null,
         meta: { command_type: commandType, devices: connectedDevices },
       });
+      scheduleQuickClearRetry();
     }
   }
   clearDevicesRef.current = clearDevices;
@@ -1426,7 +1473,15 @@ export default function SessionDetail() {
   // restores the text input for the next word.
   async function handleClearDisplay() {
     stopLiveSafetyTimer();
-    await clearDevices();
+    if (!isOnline()) {
+      // Offline: don't wait on the request. The clear is sent again when the
+      // phone reconnects (and the firmware drops the dots after 60 s anyway).
+      void clearDevices();
+      showOfflineClearToast();
+    } else {
+      await clearDevices();
+      if (clearRetryRef.current.failed) showOfflineClearToast();
+    }
     recordNoAnswers(lastLiveWord()); // the word is over
     if (activeWordId) {
       const newCompleted = new Set(completedWordIds).add(activeWordId);
@@ -1445,6 +1500,13 @@ export default function SessionDetail() {
         completedWordIds: completedWordIdsRef.current,
       });
     }
+  }
+
+  function showOfflineClearToast() {
+    showValidationToast(
+      "You're offline",
+      "The device will be cleared when the phone reconnects (the device also clears itself after 60 seconds)."
+    );
   }
 
   // ── Per-word duration stepper logic (strictly 5s - 60s hard-capped) ─────────
@@ -1993,6 +2055,8 @@ export default function SessionDetail() {
         session_id: id ?? null,
         meta: { word, chunk: chunkArr[idx], devices: connectedDevices },
       });
+    } else {
+      noteWordSent(clearRetryRef.current); // a newer word cancels any failed clear
     }
   }
 
