@@ -11,9 +11,17 @@ Each test has steps for the person at the bench, what they should see and hear, 
 - the device restarts by itself (the console shows `[BOOT] Last restart: WATCHDOG`, `CRASH` or `BROWNOUT`);
 - an answer isn't graded.
 
+## When the device sends its timing (v8.0)
+
+- **Right after every answer**, on the answer's own connection (a new one if the server already closed it).
+- **In a quiet moment**, when the dots are down and no command has arrived for **8 seconds**, but **only if no session is running** (the last session command was Pause or Finish, or none since the device started) **or 10 or more items are waiting**. A word arriving counts as a session running.
+- **Never while the dots are up.**
+
+During a quiet-moment send the device leaves Realtime for 1–3 seconds (the app shows it as busy "sync"). A command sent in that gap is missed, which is why it doesn't happen during a running session.
+
 ## Before you start
 
-1. After flashing, the console shows `[BOOT] Firmware v8.0 for DOTS-0001` and, within about 30 seconds, `[CLK] Server sync: offset ..., best round trip ...` and `[TEL] Sent N item(s), 0 refused`.
+1. After flashing, with **no session running** in the app, the console shows `[BOOT] Firmware v8.0 for DOTS-0001` and, within about 30 seconds, `[TEL] Idle window: N item(s) + clock sync`, `[CLK] Server sync: offset ..., best round trip ...` and `[TEL] Sent N item(s), 0 refused`.
 2. Copy into your notes: the `[MEM] ... (end of setup)` line, one of the minute-by-minute `[MEM]` lines, and every `[CLK] Sample` line.
 
 ```sql
@@ -34,6 +42,8 @@ Expect three rows per sync. Write the round trips down as they are; nothing is t
 **Steps.** In the app, start a normal session with the learner paired to this device and send a short word, for example `cat`. Hold ANSWER, say the word, let go.
 
 **Expect.** The same sounds and dots as v7.9: listening beep, "got it" beep, result sound; dots drop if correct. The console shows `[TEL] Window ... ms` and `[TEL] Sent N item(s), 0 refused` right after the result sound.
+
+If the console instead shows `[TEL] The answer's connection was closed by the server - using a new one`, copy that line into your notes. The next line should still be `[TEL] Sent N item(s), 0 refused`. That line means the server closed the connection and the device switched to a new one cleanly.
 
 ```sql
 -- 1a. The press: every device and server time filled, v8.0, clock synced.
@@ -99,7 +109,9 @@ order by c.updated_at desc limit 3;
 
 ## 3. Word sent, dots up, clear
 
-**Steps.** Send a short word (for example `dog`). Wait 5 seconds. Press **Clear display** in the app. Then **wait 30 seconds without touching anything**: the timing is sent in the next quiet moment (no dots up), and the console shows `[TEL] Idle window` then `[TEL] Sent N item(s), 0 refused`.
+**Steps.** Send a short word (for example `dog`). Wait 5 seconds. Press **Clear display** in the app. Then **wait 20 seconds without touching anything**.
+
+**Expect.** **No** `[TEL] Idle window` line: the session is still running, so the timing waits (fewer than 10 items queued). It is sent after Pause or Finish in test 4, so **run 3a–3c after test 4**.
 
 ```sql
 -- 3a. Command timing: the word has device_received_at (C3) and displayed_at (C4).
@@ -130,9 +142,14 @@ order by l.created_at desc limit 5;
 
 ## 4. Pause, resume, finish
 
-**Steps.** Send a word. Press **Pause**, then **Resume**, then **Finish** in the app, a few seconds apart. Then wait 30 seconds.
+**Steps.**
 
-**Expect.** The same sounds as v7.9 for each, and the dots drop at pause and finish. The console shows a `[TEL] Idle window` within about 30 seconds of finishing.
+1. Send a word. Wait 5 seconds.
+2. Press **Pause**. Wait 20 seconds. The console shows `[TEL] Idle window: N item(s)` without "(session running...)", then `[TEL] Sent N item(s), 0 refused`. This sends the timing from test 3 and from this word.
+3. Wait until `[TEL] Window ... ms` has printed and a few seconds more (the device is back on Realtime). Then press **Resume**.
+4. A few seconds later, press **Finish**. Then wait 45 seconds. If anything was queued since step 2, a second `[TEL] Idle window` shows (at least 30 s after the first).
+
+**Expect.** The same sounds as v7.9 for each, and the dots drop at pause and finish. No `[TEL] Idle window` while the session runs between Resume and Finish.
 
 ```sql
 -- 4. The session commands arrived (no timing on these, by design), and no problems
@@ -143,7 +160,7 @@ order by c.created_at desc limit 6;
 -- …then run 1d again (expect no rows).
 ```
 
-**Pass:** sounds and dots as in v7.9; nothing in 1d.
+**Pass:** sounds and dots as in v7.9; idle windows only after Pause and after Finish; nothing in 1d. Now run 3a–3c and check test 3's pass line.
 
 ## 5. Latency test answers (5 trials with an uploaded clip)
 
@@ -239,3 +256,12 @@ Then run 1d one last time (expect no rows).
 - The saved console output.
 - The `[MEM]` lines (end of setup, and a few minute-by-minute ones).
 - Pass or fail for tests 1–5, with the numbers from 2 and the `[CLK]` round trips.
+- Any `[TEL] The answer's connection was closed by the server` lines.
+
+## Notes for Phase 3 (app)
+
+- **After a "sync" rejoin**, the app compares the device's `showing` with the current word and re-sends the word if they differ. Today the app skips a re-send for a rejoin less than 15 s after `busy` ends (the after-answer rule). For a `busy: "sync"` rejoin, the app must check `showing` instead. With the v8.0 rule, a sync during a session only happens when 10+ items are waiting, but if it does and a word was sent in that 1–3 s gap, this re-send is what recovers it.
+- **Dots test runner:** pause about 10 s every 10 trials, so a quiet-moment send can run outside a session. That send only starts once the device has had **8 s** with no command. It then keeps the device off Realtime for about 1–3 s plus the reconnect, so a trial sent at 10 s could land in the gap. Make the pause **at least 15 s**, or better, wait for the device's presence to come back (busy cleared after `"sync"`) before the next trial.
+- The live answer timer starts only on `busy === "answer"` with a `press_id`. `busy: "sync"` is not an answer.
+- Test answers carry `test: true` and no `press_at`.
+- If a session is never paused or finished (for example, the app was closed), the device treats it as running. Timing then waits for the next answer, or for 10+ items. Items still waiting are lost if the device is switched off, which never affects a grade.

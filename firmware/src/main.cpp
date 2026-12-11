@@ -19,10 +19,12 @@
  *         up (C4), with Wi-Fi signal (RSSI) and the number of DOTS devices
  *         online
  *       - telemetry is queued in RAM (32 items) and sent only while the
- *         Realtime connection is closed anyway (right after an answer, on
- *         the same connection) or when idle (no dots up, quiet for 3 s, 16 s
- *         after an answer). Never while recording, never while dots are up.
- *         A full queue drops its oldest command timing, never answer timing.
+ *         Realtime connection is closed anyway: right after an answer (on
+ *         the same connection, or a new one if the server closed it), or in
+ *         an idle window: no dots up, no command for 8 s, and no session
+ *         running (paused / finished / none since boot) unless 10+ items
+ *         wait. Never while recording, never while dots are up. A full
+ *         queue drops its oldest command timing, never answer timing.
  *       - clock sync with the server (3 samples, NTP-style) at boot, when
  *         the pairing changes (before a latency test) and every hour
  *       - latency_test_answer (admin only): downloads a test clip once from
@@ -532,6 +534,10 @@ uint32_t droppedCmd = 0;   // command timing dropped because the queue was full
 uint32_t droppedOther = 0; // anything else dropped (never answer timing, see tqPush)
 unsigned long telFailedAt = 0;     // last failed send (0 = none): no window for TEL_BACKOFF_MS
 unsigned long lastCmdAt = 0;       // last command from the app (idle check)
+// A session is running: the last session command was started / resumed, or
+// a word arrived since. Paused, finished, unpaired or a fresh boot = not
+// running. Idle telemetry only runs when not running (or the queue is big).
+bool sessionRunning = false;
 unsigned long wsUpAt = 0;          // Realtime (re)connected at
 unsigned long lastAnswerEndAt = 0; // end of the last answer / test answer
 unsigned long lastIdleFlushAt = 0;
@@ -1344,6 +1350,7 @@ void handleDeviceUpdate(JsonDocument &doc)
   else
   {
     Serial.println("[PAIR] Unpaired");
+    sessionRunning = false; // v8.0
     if (chunkLen > 0)
       clearDisplay(); // no longer controlled by a session — drop the coils
     PLAY(SND_UNPAIRED);
@@ -1423,6 +1430,11 @@ void handleCommand(JsonDocument &doc)
       PLAY(SND_RESUMED);
     else if (strcmp(ctype, "session_finished") == 0)
       PLAY(SND_FINISHED);
+    // v8.0: session state for idle telemetry (a plain clear changes nothing)
+    if (strcmp(ctype, "session_started") == 0 || strcmp(ctype, "session_resumed") == 0)
+      sessionRunning = true;
+    else if (strcmp(ctype, "session_paused") == 0 || strcmp(ctype, "session_finished") == 0)
+      sessionRunning = false;
     queueCountsIfDirty(); // v8.0: the word was cleared: its counts so far
     return;
   }
@@ -1485,6 +1497,8 @@ void handleCommand(JsonDocument &doc)
     return; // would be cut off within seconds: cool down first
 
   strlcpy(curWordId, row["payload"]["session_word_id"] | "", sizeof(curWordId));
+
+  sessionRunning = true; // v8.0: a word arrived (also after a reboot mid-session)
 
   // v8.0: counters follow the session word; a new word starts new counts
   // (the outgoing word's counts are queued once the new dots are up)
@@ -2438,7 +2452,8 @@ void handleAnswerButton(unsigned long pressMs)
 #define CLOCK_REPLY_MS 3000     // a clock sync reply
 #define TEL_BACKOFF_MS 60000UL  // after a failure
 #define TEL_MAX_TRIES 3         // then the batch is dropped
-#define IDLE_QUIET_MS 3000UL    // idle window: no command for this long...
+#define IDLE_QUIET_MS 8000UL    // idle window: no command for this long...
+#define IDLE_QUEUE_IN_SESSION 10 // ...and no session running, unless this many items wait
 #define IDLE_AFTER_ANSWER_MS 16000UL // ...and this long after an answer (the app
                                      // treats a rejoin < 15 s after one as "after an answer")
 #define IDLE_MIN_GAP_MS 30000UL // at most one idle window per 30 s
@@ -2466,23 +2481,70 @@ int telemetryPost(WiFiClientSecure &c, const String &body, String &resp, unsigne
   return readResponse(c, resp, timeoutMs, true);
 }
 
+// The connection of one telemetry window. It starts on the answer's own
+// connection (reuse) when there is one. If the server has closed that one,
+// even if the device hasn't noticed yet, the request fails at once and is
+// sent again, once, on a new connection. Safe: every device-telemetry write
+// can be repeated.
+struct TelConn
+{
+  WiFiClientSecure *reuse = nullptr;
+  WiFiClientSecure own;
+  WiFiClientSecure *c = nullptr;
+
+  bool openNew()
+  {
+    own.stop();
+    own.setInsecure();
+    own.setHandshakeTimeout(TEL_CONNECT_S);
+    c = &own;
+    return own.connect(SUPABASE_HOST, 443);
+  }
+
+  // retried = this request went over a new connection after the reused one
+  // failed (its timing includes a handshake: a clock sample is thrown away)
+  int post(const String &body, String &resp, unsigned long timeoutMs, bool &retried)
+  {
+    retried = false;
+    if (!c && reuse && reuse->connected())
+      c = reuse;
+    else if (!c || !c->connected())
+    {
+      if (!openNew())
+        return -1;
+    }
+    int code = telemetryPost(*c, body, resp, timeoutMs);
+    if (code < 0 && c == reuse)
+    {
+      Serial.println("[TEL] The answer's connection was closed by the server - using a new one");
+      retried = true;
+      if (!openNew())
+        return -1;
+      code = telemetryPost(*c, body, resp, timeoutMs);
+    }
+    return code;
+  }
+};
+
 // NTP-style clock sync with the server: CLOCK_SAMPLES round trips, t0
 // taken after the connection is up. Every sample is sent (the server picks
 // the lowest round trip, migration 31). If the device clock was never set
 // (no NTP), the first reply sets it from the server's time.
 // LT-01: nothing here is tuned to pass; the round trips are what they are.
-void clockSyncRun(WiFiClientSecure &c)
+// Returns false if no sample could be taken.
+bool clockSyncRun(TelConn &tc)
 {
   int got = 0;
   double bestRtt = -1, bestOff = 0;
-  for (int attempt = 0; attempt < CLOCK_SAMPLES + 1 && got < CLOCK_SAMPLES && c.connected(); attempt++)
+  for (int attempt = 0; attempt < CLOCK_SAMPLES + 2 && got < CLOCK_SAMPLES; attempt++)
   {
     const unsigned long m0 = millis();
     const int64_t t0 = nowEpochMs();
     String body = String("{\"firmware_version\":\"" FW_VERSION "\",\"items\":[{\"type\":\"clock_sync\",\"t0\":") +
                   (t0 ? i64s(t0) : String("null")) + "}]}";
     String resp;
-    const int code = telemetryPost(c, body, resp, CLOCK_REPLY_MS);
+    bool retried;
+    const int code = tc.post(body, resp, CLOCK_REPLY_MS, retried);
     const int64_t t3 = nowEpochMs();
     const unsigned long m3 = millis();
     if (code != 200)
@@ -2490,6 +2552,8 @@ void clockSyncRun(WiFiClientSecure &c)
       Serial.printf("[CLK] Server sync failed (HTTP %d)\n", code);
       break;
     }
+    if (retried)
+      continue; // its round trip includes a new connection: not a fair sample
     JsonDocument d;
     if (deserializeJson(d, resp))
       break;
@@ -2536,6 +2600,7 @@ void clockSyncRun(WiFiClientSecure &c)
     Serial.printf("[CLK] Server sync: offset %.1f ms, best round trip %.0f ms of %d (clock from %s)\n",
                   bestOff, bestRtt, got, ntpSynced ? "NTP" : clockFromServer ? "the server" : "?");
   }
+  return got > 0;
 }
 
 void tiToJson(JsonObject o, const TItem &it)
@@ -2603,7 +2668,7 @@ void tiToJson(JsonObject o, const TItem &it)
 
 // Sends the whole queue as one batch (≤ 32 items; device-telemetry takes 50).
 // Returns false if it should back off.
-bool telemetrySendQueue(WiFiClientSecure &c)
+bool telemetrySendQueue(TelConn &tc)
 {
   if (tqLen == 0 && !droppedCmd && !droppedOther)
     return true;
@@ -2623,7 +2688,8 @@ bool telemetrySendQueue(WiFiClientSecure &c)
     serializeJson(doc, body);
   }
   String resp;
-  const int code = telemetryPost(c, body, resp, TEL_REPLY_MS);
+  bool retried;
+  const int code = tc.post(body, resp, TEL_REPLY_MS, retried);
   body = "";
   auto dropSent = [&]()
   {
@@ -2678,42 +2744,32 @@ bool telemetryWindow(WiFiClientSecure *reuse, bool withClock)
     return false;
 
   const unsigned long start = millis();
-  WiFiClientSecure own;
-  WiFiClientSecure *c = reuse;
-  auto ensure = [&]() -> bool
-  {
-    if (c && c->connected())
-      return true;
-    own.stop();
-    own.setInsecure();
-    own.setHandshakeTimeout(TEL_CONNECT_S);
-    c = &own;
-    return own.connect(SUPABASE_HOST, 443);
-  };
-
-  bool ok = ensure();
-  if (ok && withClock)
-  {
-    clockSyncRun(*c);
-    ok = ensure(); // the server may have closed it
-  }
-  if (ok)
-    ok = telemetrySendQueue(*c);
-  else
-    Serial.println("[TEL] Can't reach the server - trying again later");
-  own.stop();
+  TelConn tc;
+  tc.reuse = reuse;
+  const bool clockOk = withClock ? clockSyncRun(tc) : true;
+  bool ok = telemetrySendQueue(tc); // nothing queued = ok without sending
+  if (!queued && !clockOk)
+    ok = false; // a clock sync alone that failed: back off too
+  if (!ok)
+    Serial.println("[TEL] Telemetry not sent - trying again later");
+  tc.own.stop(); // the answer's connection (reuse) is closed by its owner
   telFailedAt = ok ? 0 : (millis() ? millis() : 1);
   Serial.printf("[TEL] Window %lu ms%s\n", millis() - start, ok ? "" : " (failed, backing off 60 s)");
   return ok;
 }
 
-// Idle window from loop(): only with no dots up and nothing happening.
+// Idle window from loop(): no dots up, no command for 8 s, and either no
+// session running (paused, finished, or none since boot) or at least 10
+// items waiting. In a running session the answers' own windows normally
+// carry everything, so a word sent by the teacher is rarely at risk.
 // Announced like an answer ("busy"), so the app doesn't re-send a word
 // that the device dropped on purpose (e.g. after a correct answer).
 void idleTelemetryTick(unsigned long now)
 {
   const bool clockWanted = clockSyncDue || clockSyncOverdue(CLOCK_SYNC_EVERY_MS);
   if (!tqLen && !droppedCmd && !droppedOther && !clockWanted)
+    return;
+  if (sessionRunning && tqLen < IDLE_QUEUE_IN_SESSION)
     return;
   if (!wsConnected || !cmdReady || !presenceReady || rtPaused || ptest.active)
     return;
@@ -2730,7 +2786,8 @@ void idleTelemetryTick(unsigned long now)
   if (WiFi.status() != WL_CONNECTED)
     return;
   lastIdleFlushAt = now;
-  Serial.printf("[TEL] Idle window: %d item(s)%s\n", tqLen, clockWanted ? " + clock sync" : "");
+  Serial.printf("[TEL] Idle window: %d item(s)%s%s\n", tqLen, clockWanted ? " + clock sync" : "",
+                sessionRunning ? " (session running, queue full enough)" : "");
   trackPresence("sync");
   sendAlive("sync");
   delay(30);
