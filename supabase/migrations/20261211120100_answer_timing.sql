@@ -111,11 +111,11 @@ create table if not exists public.answer_timings (
   device_id               uuid references public.devices (id) on delete set null,
   answer_attempt_id       uuid references public.answer_attempts (id) on delete set null,
   press_at                timestamptz,  -- T1  device: ANSWER goes down (latency test: streaming starts)
-  press_event_received_at timestamptz,  -- T2  server: grade-answer writes this row (first server contact)
+  press_event_received_at timestamptz,  -- T2  server: grade-answer writes this row (≈ end of upload: the gateway buffers the body)
   app_press_seen_at       timestamptz,  -- T3  phone:  dashboard shows the press
   release_at              timestamptz,  -- T4  device: recording stops
   upload_done_at          timestamptz,  -- T5  device: last audio chunk sent
-  function_received_at    timestamptz,  -- T6  server: grade-answer starts (before the audio has arrived)
+  function_received_at    timestamptz,  -- T6  server: grade-answer starts (≈ end of upload: the gateway buffers the body)
   audio_received_at       timestamptz,  --     server: the whole recording has arrived
   stt_started_at          timestamptz,  -- T7  server: request sent to Groq
   stt_finished_at         timestamptz,  -- T8  server: transcript received
@@ -470,7 +470,7 @@ select
   public.latency_ms(a.release_at, a.upload_done_at)           as upload_tail_ms,              -- T5 − T4
   public.latency_ms(a.release_at, a.device_result_at)         as answer_to_verdict_device_ms, -- T11 − T4
   public.latency_ms(a.audio_received_at, a.result_saved_at)   as backend_ms,                  -- T9 − audio received
-  public.latency_ms(a.function_received_at, a.result_saved_at) as function_total_ms,          -- T9 − T6 (includes speaking)
+  public.latency_ms(a.function_received_at, a.result_saved_at) as function_total_ms,          -- T9 − T6 (no speaking, no upload: the body is already buffered)
   public.latency_ms(a.stt_started_at, a.stt_finished_at)      as stt_ms,                      -- T8 − T7
   -- cross clocks, raw
   public.latency_ms(a.press_at, a.press_event_received_at)    as press_to_server_ms,          -- T2 − T1

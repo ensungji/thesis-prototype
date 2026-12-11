@@ -1332,6 +1332,30 @@ await check("26: changing only the message logs nothing; the SQL editor can swit
     eq(Object.values(c).map(Number), [232, 60], "412 − 90 − 90, 150 − 90");
   });
 
+  await check("31: latency_device_clock: lowest rtt in ± 6 h wins over nearest; then nearest; lone slow sync still used", async () => {
+    const b = base;
+    const clock = async (dev, at) => (await as(null, null,
+      `select offset_ms, rtt_ms from public.latency_device_clock('${dev}', ${T(at)})`)).rows;
+    // DEV1 already has the b sync above (offset −90, rtt 100). Add a slow sync
+    // (rtt 2000) right at p_at, and an equally good one (rtt 100) further away.
+    const ids = (await as(null, null, `insert into device_clock_syncs (source, device_id, t0_client, t1_server, t2_server, t3_client) values
+        ('device', '${DEV1}', ${T(b + 59000)}, ${T(b + 60000)}, ${T(b + 60000)}, ${T(b + 61000)}),
+        ('device', '${DEV1}', ${T(b + 120000)}, ${T(b + 120050)}, ${T(b + 120050)}, ${T(b + 120100)}),
+        ('device', '${DEV1}', ${T(b + 8 * 3600e3)}, ${T(b + 8 * 3600e3)}, ${T(b + 8 * 3600e3)}, ${T(b + 8 * 3600e3 + 10)}),
+        ('device', '${DEV2}', ${T(b + 1000)}, ${T(b + 1500)}, ${T(b + 1500)}, ${T(b + 3000)})
+      returning id`)).rows.map((r) => `'${r.id}'`).join(",");
+    try {
+      eq(await clock(DEV1, b + 60000), [{ offset_ms: -90, rtt_ms: 100 }], "rtt 100 beats the rtt 2000 sync at p_at");
+      eq(await clock(DEV1, b + 110000), [{ offset_ms: 0, rtt_ms: 100 }], "equal rtt: the nearer one");
+      eq(await clock(DEV2, b), [{ offset_ms: -500, rtt_ms: 2000 }], "only a slow sync: still used");
+      eq(await clock(DEV1, b - 7 * 3600e3), [], "nothing in ± 6 h");
+      // the 8 h sync (rtt 10) is outside the window of b + 60 s, so not chosen
+      eq(Number((await as(A, "authenticated", `select device_clock_offset_ms from answer_timing_metrics where press_id = '${PA}'`)).rows[0].device_clock_offset_ms), -90, "view");
+    } finally {
+      await as(null, null, `delete from device_clock_syncs where id in (${ids})`);
+    }
+  });
+
   await check("30: get_latency_summary: owner and admin yes, another teacher no", async () => {
     const s = (await as(A, "authenticated", `select public.get_latency_summary('${S30A}') as s`)).rows[0].s;
     eq([s.metrics.press_to_feedback_ms.median, s.metrics.stt_ms.median, s.metrics.word_to_dots_ms.median, s.avg_next_per_word, s.students.length],

@@ -204,7 +204,7 @@ async function handle(req: Request, timing: Timing | null): Promise<Response> {
     await log("warn", "answer_rejected", `Answer refused: ${auth.reason}`, { device_id: deviceId });
     return json({ error: "forbidden" }, 403);
   }
-  // v9: T2 — the press row is written while the audio is still arriving
+  // v9: T2 — the press row is written before the grade (≈ end of upload: the gateway buffers the body)
   if (timing) beginTiming(supabase, timing, deviceId, asUuid(params.get("sw")), log);
 
   let audio = new Uint8Array(0); // (type inferred — works on every Deno version)

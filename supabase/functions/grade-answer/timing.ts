@@ -4,17 +4,20 @@
 // and grade-answer does exactly what it did before.
 //
 //   T2  beginTiming(): writes the press row as soon as the device is
-//       verified, while the audio is still streaming in (grade-answer starts
-//       before the upload ends), so the dashboard gets the press over
-//       Realtime without waiting for the grade.
-//   T6  function_received_at: grade-answer started (also before the audio ends)
-//       audio_received_at: the whole recording has arrived
+//       verified, before the grade, so the dashboard gets the press over
+//       Realtime without waiting for Groq. The Supabase gateway buffers the
+//       whole request body before it starts the function (tested
+//       2026-12-11), so T2 is about the END of the upload, not the press.
+//       The live "answering" timer comes from presence/broadcast instead.
+//   T6  function_received_at: grade-answer started. Same caveat: the
+//       recording has already reached the gateway, so T6 ≈ end of upload.
+//       audio_received_at: the function has read the whole (buffered) body
 //   T7 / T8 around the Groq call, T9 after word_attempts is saved
 //   finishTiming(): after the response is sent, fills in T6–T9, the result
 //       and answer_attempt_id, and writes one 'latency' log row.
 //
 // Nothing here can change or delay a grade: every write is in try/catch, the
-// first runs alongside the upload, the last after the response is returned.
+// first runs alongside reading the body, the last after the response is returned.
 // Failures go to system_logs (event latency_write_failed).
 
 import type { SupabaseClient } from "npm:@supabase/supabase-js@2";
@@ -76,7 +79,7 @@ export function wavDurationMs(a: Uint8Array): number | null {
   return bytesPerSec > 0 ? Math.round(((a.length - 44) / bytesPerSec) * 1000) : null;
 }
 
-/** T2: the press row, written while the audio is still arriving. */
+/** T2: the press row, written before the grade (≈ end of upload: the gateway buffers the body). */
 export function beginTiming(
   supabase: SupabaseClient,
   t: Timing,
@@ -210,7 +213,7 @@ async function latencyLog(
         clock_synced: t.clockSynced,
         audio_duration_ms: t.audioDurationMs ?? null,
         press_to_server_ms: msBetween(t.pressAt, t.t2), // T2 − T1 (crosses clocks)
-        upload_ms: msBetween(t.t6, t.audioReceivedAt), // T6 → audio received (includes speaking)
+        upload_ms: msBetween(t.t6, t.audioReceivedAt), // T6 → body read (gateway already buffered it: no speaking, no upload)
         backend_ms: verdict, // audio received → T9
         stt_ms: stt, // T8 − T7
         save_ms: msBetween(t.t8, t.t9), // T9 − T8
