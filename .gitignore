@@ -23,3 +23,6 @@ yarn-error.log*
 
 # Supabase CLI cache (written by link / deploy)
 supabase/.temp/
+
+# Database dumps (schema + data; never commit)
+backups/
