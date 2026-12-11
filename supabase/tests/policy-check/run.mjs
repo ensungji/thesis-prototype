@@ -1356,6 +1356,18 @@ await check("26: changing only the message logs nothing; the SQL editor can swit
     }
   });
 
+  await check("32: latency-clips bucket: private; only an admin uploads and reads", async () => {
+    eq((await as(null, null, `select public, file_size_limit from storage.buckets where id = 'latency-clips'`)).rows,
+      [{ public: false, file_size_limit: 524288 }], "bucket");
+    const ins = (who, role, name) => as(who, role, `insert into storage.objects (bucket_id, name) values ('latency-clips', '${name}')`);
+    await ins(D, "authenticated", "t32/cat.wav");
+    await expectError(ins(A, "authenticated", "t32/teacher.wav"), denied);
+    await expectError(ins(null, "anon", "t32/anon.wav"), denied);
+    const n = async (who, role) => (await as(who, role, `select count(*)::int as n from storage.objects where bucket_id = 'latency-clips'`)).rows[0].n;
+    eq([await n(D, "authenticated"), await n(A, "authenticated"), await n(null, "anon")], [1, 0, 0], "read: admin / teacher / anon");
+    await as(null, null, `delete from storage.objects where bucket_id = 'latency-clips'`);
+  });
+
   await check("30: get_latency_summary: owner and admin yes, another teacher no", async () => {
     const s = (await as(A, "authenticated", `select public.get_latency_summary('${S30A}') as s`)).rows[0].s;
     eq([s.metrics.press_to_feedback_ms.median, s.metrics.stt_ms.median, s.metrics.word_to_dots_ms.median, s.avg_next_per_word, s.students.length],
