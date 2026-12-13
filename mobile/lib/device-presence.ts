@@ -16,10 +16,26 @@
 //   - keeps devices.status in the database honest ("connected" / "offline")
 //   - tells listeners (the session screen) when a device goes offline or
 //     comes back, with what it's showing, so the word can be re-sent
+//   - (firmware v8.0) tells them when a learner presses ANSWER: the
+//     "answering" message carries press_id / press_at for the live timer
+//
+// busy is "answer" (answer upload) or, from firmware v8.0, "sync" (a short
+// telemetry window). Either way the device closes its connection on purpose,
+// so it's AWAY: a word sent then is missed (lib/missed-words.ts).
 
 import { supabase } from "./supabase";
 
-type Info = { code?: string; showing?: string; busy?: string };
+type Info = {
+  code?: string;
+  showing?: string;
+  busy?: string;
+  // firmware v8.0, in the busy "answer" message:
+  press_id?: string;
+  press_at?: number; // epoch ms, device clock (left out when it has no clock)
+  session_word_id?: string;
+  firmware_version?: string;
+  test?: boolean; // a latency test answer (admin Test Mode): no timer
+};
 
 export type PresenceEvent =
   | {
@@ -30,22 +46,36 @@ export type PresenceEvent =
       wasOffline: boolean;
       /** It went quiet for an answer upload (firmware v7.2+ clears its display then). */
       afterAnswer: boolean;
+      /** It went quiet for a telemetry window (busy "sync", firmware v8.0). */
+      afterSync: boolean;
     }
-  | { type: "offline"; deviceId: string; code: string };
+  | { type: "offline"; deviceId: string; code: string }
+  | {
+      /** A learner pressed ANSWER (firmware v8.0). Once per press_id; never for test answers. */
+      type: "answering";
+      deviceId: string;
+      pressId: string;
+      pressAt: number | null;
+      sessionWordId: string | null;
+      /** Phone time (ms) the message arrived. */
+      receivedAt: number;
+    };
 
 const ALIVE_TIMEOUT_MS = 10000; // no "alive" this long → offline
 const BUSY_TIMEOUT_MS = 45000;  // …or this long while it uploads an answer
 const CHECK_EVERY_MS = 2000;
 const LEAVE_GRACE_MS = 8000;    // fallback for devices without "alive"
 const AFTER_ANSWER_MS = 15000;  // a rejoin this soon after an answer upload is "after an answer"
+const AFTER_SYNC_MS = 15000;    // …and after a telemetry window, "after a sync"
 
 type Dev = {
   online: boolean;
   everOnline: boolean; // seen online before in this app run
   sendsAlive: boolean; // has sent at least one "alive" (firmware v7.1+)
   lastSeen: number;
-  busy: boolean;
+  busy: string; // "" = not busy, "answer", "sync"
   answerEndedAt: number; // when it last stopped being busy with an answer (0 = never)
+  syncEndedAt: number; // …with a telemetry window
   code: string;
   showing: string;
 };
@@ -54,6 +84,26 @@ const devs = new Map<string, Dev>();
 const listeners = new Set<(e: PresenceEvent) => void>();
 let started = false;
 let synced = false;
+
+// The "answering" message comes twice (presence update + alive broadcast):
+// one event per press_id
+const seenPresses: string[] = [];
+const SEEN_PRESSES_MAX = 200;
+
+function noteAnswering(deviceId: string, info: Info) {
+  if (info.busy !== "answer" || !info.press_id || info.test) return; // v7.9: no press_id → no timer
+  if (seenPresses.includes(info.press_id)) return;
+  seenPresses.push(info.press_id);
+  if (seenPresses.length > SEEN_PRESSES_MAX) seenPresses.shift();
+  emit({
+    type: "answering",
+    deviceId,
+    pressId: info.press_id,
+    pressAt: typeof info.press_at === "number" ? info.press_at : null,
+    sessionWordId: info.session_word_id ?? null,
+    receivedAt: Date.now(),
+  });
+}
 
 function emit(e: PresenceEvent) {
   listeners.forEach((fn) => {
@@ -83,7 +133,8 @@ async function writeStatus(deviceId: string, status: "connected" | "offline") {
 function heard(id: string, info: Info, rejoined: boolean, viaAlive: boolean) {
   const prev = devs.get(id);
   const now = Date.now();
-  const busy = !!info.busy;
+  const busy = info.busy ?? "";
+  const ended = prev?.busy && !busy ? prev.busy : ""; // which busy just ended
   const d: Dev = {
     online: true,
     everOnline: prev?.everOnline ?? false,
@@ -91,8 +142,10 @@ function heard(id: string, info: Info, rejoined: boolean, viaAlive: boolean) {
     lastSeen: now,
     busy,
     // The first message after an upload may be "alive" or the presence rejoin,
-    // in either order, so remember WHEN the answer ended rather than a flag
-    answerEndedAt: prev?.busy && !busy ? now : prev?.answerEndedAt ?? 0,
+    // in either order, so remember WHEN the answer ended rather than a flag.
+    // (Older firmware only says busy "answer"; anything else counts as that.)
+    answerEndedAt: ended && ended !== "sync" ? now : prev?.answerEndedAt ?? 0,
+    syncEndedAt: ended === "sync" ? now : prev?.syncEndedAt ?? 0,
     code: info.code ?? prev?.code ?? "",
     showing: info.showing ?? prev?.showing ?? "",
   };
@@ -111,6 +164,7 @@ function heard(id: string, info: Info, rejoined: boolean, viaAlive: boolean) {
       showing: d.showing,
       wasOffline: cameOnline && d.everOnline,
       afterAnswer: !busy && d.answerEndedAt > 0 && now - d.answerEndedAt < AFTER_ANSWER_MS,
+      afterSync: !busy && d.syncEndedAt > 0 && now - d.syncEndedAt < AFTER_SYNC_MS,
     });
   }
   d.everOnline = true;
@@ -158,9 +212,11 @@ export function startDevicePresence() {
       const metas = newPresences as unknown as Info[];
       const meta = metas[metas.length - 1] ?? {};
       if (meta.busy) {
-        // just its "going quiet for an answer" update: remember it, no event
+        // just its "going quiet" update (answer upload / telemetry): remember
+        // it, no online event; a v8.0 answer starts the live timer
         const d = devs.get(key);
-        if (d) d.busy = true;
+        if (d) d.busy = meta.busy;
+        noteAnswering(key, meta);
         return;
       }
       heard(key, meta, true, false);
@@ -177,7 +233,9 @@ export function startDevicePresence() {
     })
     .on("broadcast", { event: "alive" }, ({ payload }) => {
       const p = payload as Info & { id?: string };
-      if (p?.id) heard(p.id, p, false, true);
+      if (!p?.id) return;
+      heard(p.id, p, false, true);
+      noteAnswering(p.id, p);
     })
     .on("presence", { event: "sync" }, () => {
       if (synced) return;
@@ -187,6 +245,17 @@ export function startDevicePresence() {
     .subscribe();
 
   setInterval(checkTimeouts, CHECK_EVERY_MS);
+}
+
+/**
+ * Is the device away right now (offline, or busy with an answer upload or a
+ * telemetry window)? A word sent now won't reach it. Unknown devices: false
+ * (when one appears, the normal rejoin re-send covers it).
+ */
+export function deviceAway(deviceId: string): boolean {
+  const d = devs.get(deviceId);
+  if (!d) return false;
+  return !d.online || !!d.busy;
 }
 
 /** Get told when a device comes back online or goes offline. Returns unsubscribe. */

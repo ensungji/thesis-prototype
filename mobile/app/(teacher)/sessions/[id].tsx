@@ -35,7 +35,22 @@ import {
   shouldRetrySoon,
 } from "../../../lib/clear-retry";
 import { isMaintenanceError, useMaintenance } from "../../../lib/maintenance";
-import { onDevicePresence, type PresenceEvent } from "../../../lib/device-presence";
+import { deviceAway, onDevicePresence, type PresenceEvent } from "../../../lib/device-presence";
+import {
+  type AnswerTimer,
+  attemptEndsTimer,
+  finishTimer,
+  resultFromAttempt,
+  resultFromTiming,
+  startTimer,
+  type TimerResult,
+} from "../../../lib/answer-timer";
+import { markTimingSeen, type SeenKind } from "../../../lib/timing-seen";
+import { phoneOffsetMs } from "../../../lib/phone-clock";
+import { usePhoneClockSync } from "../../../lib/use-phone-clock-sync";
+import { noteSend, shouldResend, takeMissed, type MissedMap } from "../../../lib/missed-words";
+import { useShowAnswerTimer } from "../../../lib/answer-timer-setting";
+import { AnswerTimerChip } from "../../../components/AnswerTimerChip";
 import { colors as C, fonts } from "../../../lib/theme";
 import { BrailleCell } from "../../../components/BrailleCell";
 import { BrailleLoader } from "../../../components/BrailleLoader";
@@ -519,6 +534,19 @@ export default function SessionDetail() {
 
   // ── Live attempt feed ───────────────────────────────────────────────────────
   const [liveAttempts, setLiveAttempts] = useState<WordAttempt[]>([]);
+  const liveAttemptsRef = useRef<WordAttempt[]>([]);
+  useEffect(() => {
+    liveAttemptsRef.current = liveAttempts;
+  }, [liveAttempts]);
+
+  // ── Live answer timer (Phase 3a, firmware v8.0) ─────────────────────────────
+  // One timer per learner, from their device's "answering" message to their
+  // result (lib/answer-timer.ts). The chip ticks by itself (AnswerTimerChip).
+  const [answerTimers, setAnswerTimers] = useState<Record<string, AnswerTimer>>({});
+  const answerTimersRef = useRef<Record<string, AnswerTimer>>({});
+  const [showAnswerTimer] = useShowAnswerTimer();
+  // Words sent while a device was away (lib/missed-words.ts)
+  const missedRef = useRef<MissedMap>(new Map());
 
   // ── Pulse animation for the Live dot ────────────────────────────────────────
   const pulseAnim = useRef(new Animated.Value(1)).current;
@@ -580,6 +608,23 @@ export default function SessionDetail() {
     if (sessionStatusRef.current !== "in_progress") return;
     const student = allStudents.find((s) => assignedIds.has(s.id) && s.device?.id === e.deviceId);
     if (!student) return;
+
+    if (e.type === "answering") {
+      // A learner pressed ANSWER: start their timer and record T3
+      updateAnswerTimers((prev) => ({
+        ...prev,
+        [student.id]: startTimer({
+          pressId: e.pressId,
+          studentId: student.id,
+          sessionWordId: e.sessionWordId,
+          pressAt: e.pressAt,
+          receivedAt: e.receivedAt,
+          phoneOffsetMs: phoneOffsetMs(),
+        }),
+      }));
+      recordTimingSeen(e.pressId, "press", e.receivedAt);
+      return;
+    }
     const code = student.device?.device_code || e.code || "Device";
     const first = student.full_name.split(" ")[0];
 
@@ -604,9 +649,26 @@ export default function SessionDetail() {
       isTimedSequence(session?.type) && (!isPlayingRef.current || isCooldownRef.current);
     const want =
       activeWordIdRef.current && chunkArr.length > 0 && !timedPaused ? chunkArr[idx] ?? "" : "";
-    // After an answer upload the device clears its own display on purpose
-    // (firmware v7.2): don't raise the dots again, the teacher re-sends if needed
-    if (!want || e.afterAnswer || e.showing.toUpperCase() === want.toUpperCase()) {
+    // Re-send only what it missed (lib/missed-words.ts): a word sent while it
+    // was away, or anything after a plain rejoin (power cut, Wi-Fi back). After
+    // an answer upload or a telemetry window the device's display is as it
+    // should be, and a word it dropped after a correct answer is never raised again.
+    const activeId = activeWordIdRef.current;
+    // (the device itself drops the dots after its own correct voice grade)
+    const answeredCorrectly =
+      !!activeId &&
+      attemptsForWord(liveAttemptsRef.current, { id: activeId, word: lastSentWordRef.current }).some(
+        (a) => a.student_id === student.id && a.graded_by === "auto" && a.is_correct === true && !a.needs_review
+      );
+    const resend = shouldResend({
+      want,
+      showing: e.showing,
+      missed: takeMissed(missedRef.current, e.deviceId),
+      afterAnswer: e.afterAnswer,
+      afterSync: e.afterSync,
+      answeredCorrectly,
+    });
+    if (!resend) {
       // Nothing to re-send — just say it's back (if it had been offline)
       if (e.wasOffline) {
         setDeviceToast({
@@ -624,12 +686,14 @@ export default function SessionDetail() {
     }
 
     const word = lastSentWordRef.current;
+    noteSend(missedRef.current, e.deviceId, want, deviceAway(e.deviceId));
     supabase
       .from("device_commands")
       .insert({
         device_id: e.deviceId,
         session_id: id,
         command_type: "display_chunk",
+        app_sent_at: new Date().toISOString(), // C1 (phone time)
         payload: {
           word,
           session_word_id: asWordId(activeWordIdRef.current),
@@ -660,6 +724,55 @@ export default function SessionDetail() {
     });
   };
   useEffect(() => onDevicePresence((e) => presenceHandlerRef.current(e)), []);
+
+  function updateAnswerTimers(fn: (prev: Record<string, AnswerTimer>) => Record<string, AnswerTimer>) {
+    const next = fn(answerTimersRef.current);
+    if (next === answerTimersRef.current) return;
+    answerTimersRef.current = next;
+    setAnswerTimers(next);
+  }
+
+  // T3 / T10: fire-and-forget, retried with the same time until the timing row exists
+  function recordTimingSeen(pressId: string, kind: SeenKind, seenAt: number) {
+    markTimingSeen(pressId, kind, seenAt, {
+      rpc: async (p, k, at) => supabase.rpc("mark_timing_seen", { p_press_id: p, p_kind: k, p_seen_at: at }),
+      isOnline,
+    });
+  }
+
+  // A result for a learner whose timer runs: stop it and record T10
+  function endAnswerTimer(studentId: string, match: (t: AnswerTimer) => boolean, result: TimerResult) {
+    const t = answerTimersRef.current[studentId];
+    if (!t || t.result || !match(t)) return;
+    const at = Date.now();
+    updateAnswerTimers((prev) => ({ ...prev, [studentId]: finishTimer(t, result, at) }));
+    recordTimingSeen(t.pressId, "result", at);
+  }
+  const onAttemptForTimer = (a: WordAttempt) => {
+    if (a.student_id) endAnswerTimer(a.student_id, (t) => attemptEndsTimer(t, a), resultFromAttempt(a));
+  };
+  const onAttemptForTimerRef = useRef(onAttemptForTimer);
+  onAttemptForTimerRef.current = onAttemptForTimer;
+  // answer_timings carries the press_id: covers a kept teacher grade and
+  // answers that weren't graded (no word / error), which have no word_attempts row
+  const onTimingRowRef = useRef((_row: { press_id?: string; student_id?: string | null; result?: string | null }) => {});
+  onTimingRowRef.current = (row) => {
+    const result = resultFromTiming(row.result);
+    if (!row.press_id || !result) return;
+    const entry = Object.values(answerTimersRef.current).find((t) => t.pressId === row.press_id);
+    if (entry) endAnswerTimer(entry.studentId, (t) => t.pressId === row.press_id, result);
+  };
+
+  // A new word: last word's final times go; a timer still running stays
+  useEffect(() => {
+    updateAnswerTimers((prev) => {
+      const keep = Object.fromEntries(Object.entries(prev).filter(([, t]) => !t.result && Date.now() - t.startAt < 40000));
+      return Object.keys(keep).length === Object.keys(prev).length ? prev : keep;
+    });
+  }, [activeWordId]);
+
+  // Phone clock offset: when the screen opens, then every 30 min (not for a finished session)
+  usePhoneClockSync(id, !!session && session.status !== "finished");
   useEffect(() => {
     sessionStatusRef.current = session?.status ?? null;
   }, [session?.status]);
@@ -1036,6 +1149,7 @@ export default function SessionDetail() {
           setLiveAttempts((prev) =>
             prev.some((a) => a.id === attempt.id) ? prev : [attempt, ...prev]
           );
+          onAttemptForTimerRef.current(attempt);
         }
       )
       // One answer per student per word: a second voice answer (or the
@@ -1050,6 +1164,15 @@ export default function SessionDetail() {
               ? prev.map((a) => (a.id === attempt.id ? { ...a, ...attempt } : a))
               : [attempt, ...prev]
           );
+          onAttemptForTimerRef.current(attempt);
+        }
+      )
+      // Answer timing rows (firmware v8.0): the result for a press_id
+      .on(
+        "postgres_changes",
+        { event: "*", schema: "public", table: "answer_timings", filter: `session_id=eq.${id}` },
+        (payload) => {
+          onTimingRowRef.current(payload.new as { press_id?: string; result?: string | null });
         }
       )
       .subscribe();
@@ -1390,10 +1513,13 @@ export default function SessionDetail() {
 
     if (connectedDevices.length === 0) return;
 
+    const sentAt = new Date().toISOString(); // C1 (phone time)
+    connectedDevices.forEach((d) => noteSend(missedRef.current, d, "", false));
     const commands = connectedDevices.map((device_id) => ({
       device_id,
       session_id: id,
       command_type: commandType,
+      app_sent_at: sentAt,
       payload: {
         word: "",
         chunk: "",
@@ -2037,10 +2163,15 @@ export default function SessionDetail() {
     if (connectedDevices.length === 0) return; // no paired devices, UI still shows
 
     // [REALTIME] ESP32 listens to device_commands via Supabase Realtime
+    const sentAt = new Date().toISOString(); // C1 (phone time)
+    // A device away now (offline, uploading an answer, telemetry) misses it:
+    // re-sent when it's back (presence handler, lib/missed-words.ts)
+    connectedDevices.forEach((d) => noteSend(missedRef.current, d, chunkArr[idx] ?? "", deviceAway(d)));
     const commands = connectedDevices.map((device_id) => ({
       device_id,
       session_id: id,
       command_type: "display_chunk" as const,
+      app_sent_at: sentAt,
       payload: {
         word,
         session_word_id: asWordId(activeWordIdRef.current),
@@ -3583,6 +3714,8 @@ export default function SessionDetail() {
                   <View
                     style={[styles.statusDot, { backgroundColor: color }]}
                   />
+                  {/* Live answer timer: only on the learner who is answering */}
+                  {showAnswerTimer && answerTimers[s.id] && <AnswerTimerChip timer={answerTimers[s.id]} />}
                 </View>
               );
             })}
