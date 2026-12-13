@@ -302,6 +302,19 @@ order by sw.order_index, s.full_name;
 - The counts match the button lines.
 - v7.9 tries have an empty `firmware_version` and empty times.
 
+## C7. "Timing data still arriving" note
+
+1. Finish a session where v8.0 devices answered. Within 2 minutes, open its Review screen, or the session's report/export screen.
+2. Under Export PDF / Export CSV a note shows: "Timing data still arriving (X of Y answers) — refresh in a moment", with **Refresh**.
+3. Tap **Export CSV** while the note is showing.
+4. Wait, or tap Refresh now and then.
+5. Look at the Analytics tab and the student's page right after a session: they show the same note while that session's times come in.
+
+**Pass:**
+- Export works while the note is showing (it never blocks).
+- The note disappears by itself once 2 minutes have passed and every answer has T1, T4 and T11 (it rechecks every 15 s).
+- A session finished more than 30 minutes ago never shows the note.
+
 ## What to send back (3c)
 
 - Pass or fail for C1–C6.
