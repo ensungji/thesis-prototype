@@ -1,5 +1,14 @@
 // supabase/functions/grade-answer/index.ts
-// Braille D.O.T.S. — voice answer grading  (v8)
+// Braille D.O.T.S. — voice answer grading  (v9)
+//
+// v9: answer timing (migration 30, see timing.ts). Only when the request has
+//     the optional headers x-press-id (uuid) and x-press-at (epoch ms), sent
+//     by firmware v8.0+: answer_timings gets T2 and T6–T9, one 'latency' row
+//     goes to system_logs, and the response also carries press_id. Without
+//     x-press-id (v7.9) grading, writes and the response are unchanged.
+//     Timing writes never block or change a grade.
+//     Also: latency_test_answer commands (migration 30) are skipped when
+//     looking up the device's current word (there are none for v7.9).
 //
 // v8: each try also saves device_id and late (migration 27; still works
 //     without it). Response unchanged.
@@ -56,6 +65,8 @@
 
 import { createClient } from "npm:@supabase/supabase-js@2";
 import { checkDeviceSecret } from "../_shared/device-auth.ts";
+import { inBackground } from "../_shared/latency.ts";
+import { beginTiming, finishTiming, nowIso, readTiming, type Timing, wavDurationMs } from "./timing.ts";
 
 const GROQ_MODEL = "whisper-large-v3";
 
@@ -172,7 +183,15 @@ function fixWavSizes(a: Uint8Array) {
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const asUuid = (v: unknown) => (typeof v === "string" && UUID_RE.test(v) ? v : null);
 
+// Timing (v9) wraps the grading: nothing changes when timing is null.
 Deno.serve(async (req) => {
+  const timing = readTiming(req);
+  const res = await handle(req, timing);
+  if (timing?.deviceId) inBackground(finishTiming(supabase, timing, res.status, log));
+  return res;
+});
+
+async function handle(req: Request, timing: Timing | null): Promise<Response> {
   if (req.method !== "POST") return json({ error: "POST only" }, 405);
 
   const params = new URL(req.url).searchParams;
@@ -185,6 +204,8 @@ Deno.serve(async (req) => {
     await log("warn", "answer_rejected", `Answer refused: ${auth.reason}`, { device_id: deviceId });
     return json({ error: "forbidden" }, 403);
   }
+  // v9: T2 — the press row is written before the grade (≈ end of upload: the gateway buffers the body)
+  if (timing) beginTiming(supabase, timing, deviceId, asUuid(params.get("sw")), log);
 
   let audio = new Uint8Array(0); // (type inferred — works on every Deno version)
   try {
@@ -192,6 +213,10 @@ Deno.serve(async (req) => {
   } catch {
     // the device aborted the upload (e.g. button released too early)
     return json({ error: "upload aborted" }, 400);
+  }
+  if (timing) {
+    timing.audioReceivedAt = nowIso();
+    timing.audioDurationMs = wavDurationMs(audio);
   }
   if (audio.length < 1000) return json({ error: "audio too short" }, 400);
   fixWavSizes(audio);
@@ -216,6 +241,7 @@ Deno.serve(async (req) => {
     });
     return json({ error: "device not paired" }, 400);
   }
+  if (timing) timing.studentId = device.paired_student_id;
 
   // ── 2. Which word is being answered? ─────────────────────────────────
   let word = "";
@@ -250,6 +276,7 @@ Deno.serve(async (req) => {
       .from("device_commands")
       .select("payload, created_at")
       .eq("device_id", deviceId)
+      .neq("command_type", "latency_test_answer") // v9: not a word on the display
       .order("created_at", { ascending: false })
       .limit(1)
       .maybeSingle();
@@ -267,6 +294,7 @@ Deno.serve(async (req) => {
           .from("device_commands")
           .select("created_at")
           .eq("device_id", deviceId)
+          .neq("command_type", "latency_test_answer") // v9
           .eq("payload->>session_word_id", sessionWordId)
           .order("created_at", { ascending: false })
           .limit(1)
@@ -281,6 +309,7 @@ Deno.serve(async (req) => {
       .from("device_commands")
       .select("session_id, payload, created_at")
       .eq("device_id", deviceId)
+      .neq("command_type", "latency_test_answer") // v9: not a word on the display
       .order("created_at", { ascending: false })
       .limit(1)
       .maybeSingle();
@@ -298,9 +327,15 @@ Deno.serve(async (req) => {
         device_id: deviceId,
         session_id: cmd?.session_id,
       });
-      return json({ result: "no_word", error: "no active word" });
+      if (timing) timing.result = "no_word";
+      return json({ result: "no_word", error: "no active word", ...(timing ? { press_id: timing.pressId } : {}) });
     }
     responseTimeMs = Math.max(0, Date.now() - new Date(cmd.created_at).getTime());
+  }
+  if (timing) {
+    timing.sessionId = sessionId;
+    timing.sessionWordId = sessionWordId;
+    timing.word = word;
   }
 
   const expected = lettersOnly(word);
@@ -336,6 +371,7 @@ Deno.serve(async (req) => {
     "A young child reads one English word out loud, or spells it letter by letter.",
   );
 
+  if (timing) timing.t7 = nowIso();
   const groqRes = await fetch("https://api.groq.com/openai/v1/audio/transcriptions", {
     method: "POST",
     headers: { Authorization: `Bearer ${Deno.env.get("GROQ_API_KEY")}` },
@@ -343,6 +379,7 @@ Deno.serve(async (req) => {
   });
   if (!groqRes.ok) {
     const detail = await groqRes.text();
+    if (timing) timing.t8 = nowIso();
     console.error("groq error:", detail);
     await log("error", "grade_failed", `Speech-to-text failed (HTTP ${groqRes.status})`, {
       device_id: deviceId,
@@ -352,6 +389,7 @@ Deno.serve(async (req) => {
     return json({ error: "transcription failed", detail }, 502);
   }
   const stt = await groqRes.json();
+  if (timing) timing.t8 = nowIso();
 
   const transcript: string = (stt.text ?? "").trim();
   const segments: { avg_logprob: number; no_speech_prob: number }[] = stt.segments ?? [];
@@ -480,6 +518,11 @@ Deno.serve(async (req) => {
     });
     return json({ error: saveErr.message, transcript }, 500);
   }
+  if (timing) {
+    timing.t9 = nowIso();
+    timing.result = result;
+    timing.attemptNo = attemptNo;
+  }
 
   await log(
     "info",
@@ -520,8 +563,9 @@ Deno.serve(async (req) => {
     late,
     locked,
     tries: attemptNo,
+    ...(timing ? { press_id: timing.pressId } : {}),
   });
-});
+}
 
 // ── Helpers for steps 6–8 ─────────────────────────────────────────────────────
 

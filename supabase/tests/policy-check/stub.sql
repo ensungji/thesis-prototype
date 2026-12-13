@@ -16,6 +16,8 @@ create function storage.foldername(name text) returns text[] language sql immuta
   select (string_to_array(name, '/'))[1:array_length(string_to_array(name, '/'), 1) - 1]
 $$;
 create table storage.objects (id uuid primary key default gen_random_uuid(), bucket_id text, name text);
+create table storage.buckets (id text primary key, name text not null, public boolean default false,
+  file_size_limit bigint, allowed_mime_types text[]);
 alter table storage.objects enable row level security;
 
 create table public.profiles (
@@ -46,6 +48,17 @@ create table public.letter_attempts (id uuid primary key default gen_random_uuid
   word_attempt_id uuid references public.word_attempts(id));
 create table public.word_library (id uuid primary key default gen_random_uuid(), teacher_id uuid, word text, category text, difficulty text);
 create table public.device_events (id uuid primary key default gen_random_uuid(), device_id uuid);
+-- device_commands as in the live schema (inspect query, 11 Dec 2026)
+create table public.device_commands (id uuid primary key default gen_random_uuid(),
+  device_id uuid not null references public.devices(id) on delete cascade,
+  session_id uuid references public.sessions(id) on delete set null,
+  command_type text not null, payload jsonb not null default '{}',
+  sent_at timestamptz default now(), acknowledged boolean default false,
+  created_at timestamptz not null default now());
+alter table public.device_commands add constraint device_commands_command_type_check
+  check (command_type = any (array['display_chunk','session_started','session_paused','session_resumed','session_finished'])) not valid;
+create function public.update_updated_at() returns trigger language plpgsql as $$
+begin new.updated_at = now(); return new; end $$;
 -- columns as the app, grade-answer and migration 26 write them
 create table public.system_logs (id uuid primary key default gen_random_uuid(), source text,
   user_id uuid default auth.uid(), created_at timestamptz default now(), level text, event text,
@@ -53,14 +66,14 @@ create table public.system_logs (id uuid primary key default gen_random_uuid(), 
 
 do $$ declare t text; begin
   foreach t in array array['profiles','students','sessions','session_words','session_students','devices',
-    'word_attempts','letter_attempts','word_library','device_events','system_logs'] loop
+    'word_attempts','letter_attempts','word_library','device_events','device_commands','system_logs'] loop
     execute format('alter table public.%I enable row level security', t);
   end loop;
 end $$;
 
 grant usage on schema public, storage, auth to anon, authenticated;
 grant all on all tables in schema public to anon, authenticated;
-grant select on storage.objects to anon, authenticated;
+grant select, insert on storage.objects to anon, authenticated;
 grant execute on function auth.uid() to anon, authenticated;
 -- like Supabase: tables created later (by migrations) are granted to the API roles too
 alter default privileges in schema public grant all on tables to anon, authenticated;
@@ -113,6 +126,14 @@ create policy "Teachers can update own devices" on devices for update using
 create policy "esp32 read devices" on devices for select to anon using (true);
 create policy "teachers pair devices" on devices for update to authenticated using (true) with check (true);
 create policy "teachers read devices" on devices for select to authenticated using (true);
+
+create policy "Teachers can insert own device commands" on device_commands for insert with check
+  (exists (select 1 from devices join students on students.id = devices.paired_student_id
+           where devices.id = device_commands.device_id and students.teacher_id = auth.uid()));
+create policy "Teachers can view own device commands" on device_commands for select using
+  (exists (select 1 from devices join students on students.id = devices.paired_student_id
+           where devices.id = device_commands.device_id and students.teacher_id = auth.uid()));
+create policy "esp32 read commands" on device_commands for select to anon using (true);
 
 create policy "Teachers can insert own word attempts" on word_attempts for insert with check
   (exists (select 1 from students where students.id = word_attempts.student_id and students.teacher_id = auth.uid()));

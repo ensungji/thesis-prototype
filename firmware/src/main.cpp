@@ -1,8 +1,36 @@
 /*
  * ================================================================
- * BRAILLE D.O.T.S. — FIRMWARE v7.9 (Supabase Realtime + Voice)
+ * BRAILLE D.O.T.S. — FIRMWARE v8.0 (Supabase Realtime + Voice)
  * File: src/main.cpp
  *
+ * v8.0: answer timing and latency testing (docs/answer-timing-plan.md).
+ *       Needs grade-answer v9 and device-telemetry v1 (migrations 30-32).
+ *       Coils, buttons, recording, sounds, Wi-Fi and the heat settings are
+ *       exactly as in v7.9 (HEAT_BUDGET_ENABLED 0, 60 s per-word cutoff ON).
+ *       - clock: NTP (pool.ntp.org, time.google.com), started after Wi-Fi
+ *         without waiting; if NTP never answers, the clock is set from the
+ *         server's time. No clock = times sent as null (clock_synced false).
+ *       - every answer gets a press_id (UUID) and its press time (T1): in the
+ *         "answering" message to the app and as x-press-id / x-press-at
+ *         headers to grade-answer. Release (T4), end of upload (T5) and the
+ *         result sound (T11) go to device-telemetry afterwards.
+ *       - NEXT / BACK / ANSWER counters per session word (button_counts)
+ *       - command timing: when a word arrives (C3) and when its last dot is
+ *         up (C4), with Wi-Fi signal (RSSI) and the number of DOTS devices
+ *         online
+ *       - telemetry is queued in RAM (32 items) and sent only while the
+ *         Realtime connection is closed anyway: right after an answer (on
+ *         the same connection, or a new one if the server closed it), or in
+ *         an idle window: no dots up, no command for 8 s, and no session
+ *         running (paused / finished / none since boot) unless 10+ items
+ *         wait. Never while recording, never while dots are up. A full
+ *         queue drops its oldest command timing, never answer timing.
+ *       - clock sync with the server (3 samples, NTP-style) at boot, when
+ *         the pairing changes (before a latency test) and every hour
+ *       - latency_test_answer (admin only): downloads a test clip once from
+ *         the latency-clips bucket (signed URL), keeps up to 8 in LittleFS,
+ *         and streams it to grade-answer at real-time speed, as if ANSWER
+ *         were held. T1 = streaming starts.
  * v7.9: - heat-budget cooldown turned OFF (HEAT_BUDGET_ENABLED 0): words are
  *         never refused and dots never drop for "cooling down". Heat is still
  *         logged ([HEAT] lines). The 60 s per-word safety timer stays ON.
@@ -118,6 +146,10 @@
 #include <ArduinoJson.h>
 #include <HTTPClient.h>
 #include <driver/i2s.h>
+#include <LittleFS.h>  // v8.0: latency test clips (the existing "spiffs" partition)
+#include <time.h>      // v8.0: clock
+#include <sys/time.h>
+#include <esp_sntp.h>
 
 // ── Microphone (INMP441 on I2S0) ──────────────────────────────
 #define MIC_PORT I2S_NUM_0
@@ -166,6 +198,8 @@ size_t recCapacity = 0;    // audio bytes that fit in recBuf
 // ── Supabase config ───────────────────────────────────────────
 #define SUPABASE_HOST "nacknvkbcjxuthtycdzj.supabase.co"
 #define SUPABASE_KEY "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBhYmFzZSIsInJlZiI6Im5hY2tudmtiY2p4dXRodHljZHpqIiwicm9sZSI6ImFub24iLCJpYXQiOjE3NzkxMTU3NjcsImV4cCI6MjA5NDY5MTc2N30.tFeY8qDCWA43dYHVv72OPfDcp3dSzNB06mSYc1Hgx9I"
+
+#define FW_VERSION "v8.0"
 
 // ── Device pairing code ───────────────────────────────────────
 // Type this code in the app: Student → Pair Device.
@@ -322,6 +356,314 @@ int wordLen = 0;
 int partIdx = 0;   // which 5-letter part is on the cells (0 = first)
 int partCount = 0; // how many parts the word has
 unsigned long lastPageAt = 0;
+
+// ═════════════════════════════════════════════════════════════
+// v8.0: TIMING, BUTTON COUNTERS, TELEMETRY QUEUE (state + helpers)
+// Nothing here talks to the network: items wait in RAM until a moment when
+// the Realtime connection is closed anyway (see telemetryWindow()).
+// ═════════════════════════════════════════════════════════════
+
+// ── Clock ─────────────────────────────────────────────────────
+volatile bool ntpSynced = false;    // NTP has set the clock at least once
+volatile bool clockSyncDue = true;  // do a server clock sync at the next window
+bool clockFromServer = false;       // set from the server's time (NTP never answered)
+unsigned long lastClockSyncAt = 0;  // millis() of the last server sync (0 = never)
+double clockOffsetMs = 0;           // best sample of the last sync: server − device
+double clockRttMs = -1;             // its round trip (< 0 = no sync yet)
+#define CLOCK_SYNC_EVERY_MS 3600000UL       // hourly (idle windows)
+#define CLOCK_SYNC_AFTER_ANSWER_MS 7200000UL // after an answer only if 2 h overdue
+#define CLOCK_SAMPLES 3
+
+bool clockValid() { return time(nullptr) > 1700000000; } // set (after Nov 2023)
+
+int64_t nowEpochMs()
+{
+  if (!clockValid())
+    return 0;
+  struct timeval tv;
+  gettimeofday(&tv, nullptr);
+  return (int64_t)tv.tv_sec * 1000 + tv.tv_usec / 1000;
+}
+
+// Epoch ms of an earlier millis() moment (0 = clock not set)
+int64_t epochAt(unsigned long ms)
+{
+  int64_t now = nowEpochMs();
+  return now ? now - (int64_t)(uint32_t)(millis() - ms) : 0;
+}
+
+// int64 → decimal text (Arduino's String has no int64 constructor here)
+String i64s(int64_t v)
+{
+  char b[24];
+  snprintf(b, sizeof(b), "%lld", (long long)v);
+  return String(b);
+}
+
+void onNtpSync(struct timeval *) // runs in the SNTP task: flags only
+{
+  ntpSynced = true;
+  clockFromServer = false;
+  clockSyncDue = true; // the device clock moved: measure the server offset again
+}
+
+// After Wi-Fi connects. Doesn't wait: SNTP syncs in the background and
+// re-syncs every hour by itself.
+void clockStart()
+{
+  sntp_set_time_sync_notification_cb(onNtpSync);
+  configTime(0, 0, "pool.ntp.org", "time.google.com");
+  Serial.println("[CLK] NTP started (not waiting for it)");
+}
+
+// ── press_id: UUID v4 from the hardware random generator ──────
+void makeUuid(char *out) // 37 bytes
+{
+  uint8_t b[16];
+  for (int i = 0; i < 16; i += 4)
+  {
+    uint32_t r = esp_random();
+    memcpy(b + i, &r, 4);
+  }
+  b[6] = (b[6] & 0x0F) | 0x40; // version 4
+  b[8] = (b[8] & 0x3F) | 0x80; // variant
+  snprintf(out, 37, "%02x%02x%02x%02x-%02x%02x-%02x%02x-%02x%02x-%02x%02x%02x%02x%02x%02x",
+           b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7], b[8], b[9], b[10], b[11], b[12], b[13], b[14], b[15]);
+}
+
+// ── DOTS devices online (from the dots-presence state) ────────
+// Only devices track presence on that channel (the app just listens).
+#define MAX_PEERS 8
+char peerKey[MAX_PEERS][40];
+int peerMetas[MAX_PEERS];
+int peerCount = 0;
+bool peersKnown = false;
+
+void peerAdjust(const char *key, int delta)
+{
+  for (int i = 0; i < peerCount; i++)
+    if (strcmp(peerKey[i], key) == 0)
+    {
+      peerMetas[i] += delta;
+      if (peerMetas[i] <= 0)
+      { // gone: move the last one into its place
+        peerCount--;
+        if (i != peerCount)
+        {
+          strlcpy(peerKey[i], peerKey[peerCount], sizeof(peerKey[i]));
+          peerMetas[i] = peerMetas[peerCount];
+        }
+      }
+      return;
+    }
+  if (delta > 0 && peerCount < MAX_PEERS)
+  {
+    strlcpy(peerKey[peerCount], key, sizeof(peerKey[peerCount]));
+    peerMetas[peerCount++] = delta;
+  }
+}
+
+// 1..8, or 0 = unknown (not sent)
+uint8_t activeDevices()
+{
+  if (!peersKnown)
+    return 0;
+  int n = peerCount < 1 ? 1 : peerCount; // this device is one of them
+  return (uint8_t)(n > MAX_PEERS ? MAX_PEERS : n);
+}
+
+int8_t rssiNow() // 0 = unknown (not sent)
+{
+  long r = WiFi.RSSI();
+  return (r < 0 && r >= -127) ? (int8_t)r : 0;
+}
+
+// ── Button counters for the current session word ──────────────
+// They follow the word of the last display_chunk and reset only when a
+// display_chunk brings a different session_word_id (not when paging).
+//   next / back: every debounced press (also ones the 300 ms limit ignores)
+//   edge: NEXT / BACK at the first or last part
+//   page: real part changes
+//   holds: answers that were uploaded
+//   taps: too-short ANSWER presses and "hold it" taps while busy
+struct WordCounts
+{
+  char sw[40];
+  uint16_t next, back, edge, page, taps, holds;
+  bool dirty; // changed since last queued
+};
+WordCounts cnt = {};
+#define COUNT(field)          \
+  do                          \
+  {                           \
+    if (cnt.sw[0])            \
+    {                         \
+      cnt.field++;            \
+      cnt.dirty = true;       \
+    }                         \
+  } while (0)
+
+// ── Telemetry queue (RAM, sent in one batch to device-telemetry) ──
+enum : uint8_t
+{
+  TI_STARTED,  // answer_started   (only when grade-answer may not have seen the press)
+  TI_TIMING,   // answer_timing
+  TI_COUNTS,   // button_counts
+  TI_COMMAND,  // command_timing
+  TI_CLOCK     // clock_sync_result
+};
+struct TItem
+{
+  uint8_t type;
+  bool synced;    // false: the device clock wasn't set
+  int8_t rssi;    // 0 = unknown
+  uint8_t active; // 0 = unknown
+  char id[40];    // press_id / command_id
+  char sw[40];    // session_word_id
+  int64_t t[4];   // epoch ms, 0 = unknown. started: press_at | timing: release,
+                  // upload_done, result | command: received, displayed | clock: t0..t3
+  uint16_t n[6];  // button counts
+  float offset;   // clock offset / rtt at the time (rtt < 0 = unknown)
+  float rtt;
+};
+#define TQ_CAP 32
+TItem tq[TQ_CAP];
+int tqLen = 0;
+int tqTries = 0;           // failed sends of the items now at the front
+uint32_t droppedCmd = 0;   // command timing dropped because the queue was full
+uint32_t droppedOther = 0; // anything else dropped (never answer timing, see tqPush)
+unsigned long telFailedAt = 0;     // last failed send (0 = none): no window for TEL_BACKOFF_MS
+unsigned long lastCmdAt = 0;       // last command from the app (idle check)
+// A session is running: the last session command was started / resumed, or
+// a word arrived since. Paused, finished, unpaired or a fresh boot = not
+// running. Idle telemetry only runs when not running (or the queue is big).
+bool sessionRunning = false;
+unsigned long wsUpAt = 0;          // Realtime (re)connected at
+unsigned long lastAnswerEndAt = 0; // end of the last answer / test answer
+unsigned long lastIdleFlushAt = 0;
+unsigned long resultSoundMs = 0;   // T11 of the last answer (set in finishAnswer)
+unsigned long wsMsgAtMs = 0;       // when the Realtime message being handled arrived
+
+TItem tiNew(uint8_t type)
+{
+  TItem it;
+  memset(&it, 0, sizeof(it));
+  it.type = type;
+  it.synced = clockValid();
+  it.rssi = rssiNow();
+  it.active = activeDevices();
+  it.offset = (float)clockOffsetMs;
+  it.rtt = (float)clockRttMs;
+  return it;
+}
+
+void tqRemove(int i)
+{
+  if (i < 0 || i >= tqLen)
+    return;
+  memmove(&tq[i], &tq[i + 1], (tqLen - i - 1) * sizeof(TItem));
+  tqLen--;
+}
+
+// Full queue: drop the oldest command timing. If there is none, the oldest
+// clock result, then the oldest button counts. Answer timing is never
+// dropped to make room (a new one is refused only if nothing else is left).
+bool tqPush(const TItem &it)
+{
+  if (it.type == TI_COUNTS) // newer counts for the same word replace the older
+    for (int i = 0; i < tqLen; i++)
+      if (tq[i].type == TI_COUNTS && strcmp(tq[i].sw, it.sw) == 0)
+      {
+        tq[i] = it;
+        return true;
+      }
+  if (tqLen == TQ_CAP)
+  {
+    int drop = -1;
+    for (int i = 0; i < tqLen && drop < 0; i++)
+      if (tq[i].type == TI_COMMAND)
+        drop = i;
+    if (drop >= 0)
+    {
+      tqRemove(drop);
+      droppedCmd++;
+    }
+    else if (it.type == TI_COMMAND)
+    {
+      droppedCmd++;
+      return false;
+    }
+    else
+    {
+      for (int i = 0; i < tqLen && drop < 0; i++)
+        if (tq[i].type == TI_CLOCK)
+          drop = i;
+      for (int i = 0; i < tqLen && drop < 0; i++)
+        if (tq[i].type == TI_COUNTS)
+          drop = i;
+      droppedOther++;
+      if (drop < 0)
+      {
+        Serial.println("[TEL] Queue full of answer timing - newest item dropped");
+        return false;
+      }
+      tqRemove(drop);
+    }
+    Serial.printf("[TEL] Queue full - dropped (command %u, other %u so far)\n",
+                  (unsigned)droppedCmd, (unsigned)droppedOther);
+  }
+  tq[tqLen++] = it;
+  return true;
+}
+
+void queueCounts(const WordCounts &c)
+{
+  if (!c.sw[0])
+    return;
+  TItem it = tiNew(TI_COUNTS);
+  strlcpy(it.sw, c.sw, sizeof(it.sw));
+  it.n[0] = c.next;
+  it.n[1] = c.back;
+  it.n[2] = c.edge;
+  it.n[3] = c.page;
+  it.n[4] = c.taps;
+  it.n[5] = c.holds;
+  tqPush(it);
+}
+
+// The current word's counts, if they changed since last queued
+void queueCountsIfDirty()
+{
+  if (cnt.sw[0] && cnt.dirty)
+  {
+    queueCounts(cnt);
+    cnt.dirty = false;
+  }
+}
+
+// What the app hears in the "answering" message (extra fields; the app
+// reads only id / code / showing / busy, so older apps are unaffected)
+struct PressInfo
+{
+  const char *pressId;
+  int64_t pressAt; // 0 = unknown (not sent)
+  const char *sw;
+  bool test;
+};
+
+// ── latency_test_answer waiting to run (it can't run inside the Realtime
+//    callback: it closes that connection) ─────────────────────
+struct PendingTest
+{
+  bool active;
+  char pressId[40];
+  char clipId[41];
+  char sw[40];
+  char cmdId[40];
+  String url;
+  unsigned long rxMs; // C3
+};
+PendingTest ptest;
 
 // ── Heat budget (per coil, builds up across words) ────────────
 // The 60 s timer limits ONE word. This limits words back to back.
@@ -855,9 +1197,25 @@ void rtSendQuiet(const String &json)
     wsClient.sendTXT(json.c_str());
 }
 
+// v8.0: the press of an answer, added to the "answering" message
+void addPressInfo(JsonObject m, const PressInfo *pi)
+{
+  if (!pi)
+    return;
+  m["press_id"] = pi->pressId;
+  if (pi->pressAt)
+    m["press_at"] = pi->pressAt; // epoch ms (device clock)
+  if (pi->sw && pi->sw[0])
+    m["session_word_id"] = pi->sw;
+  m["firmware_version"] = FW_VERSION;
+  if (pi->test)
+    m["test"] = true;
+}
+
 // "I'm alive" broadcast every ALIVE_MS. busy = "answer" just before the
 // socket closes on purpose for an answer upload (app waits longer then).
-void sendAlive(const char *busy = "")
+// v8.0: busy = "sync" before a telemetry window (also closes it on purpose)
+void sendAlive(const char *busy = "", const PressInfo *pi = nullptr)
 {
   if (!presenceReady)
     return;
@@ -874,6 +1232,7 @@ void sendAlive(const char *busy = "")
   m["showing"] = chunkBuf;
   if (busy[0])
     m["busy"] = busy;
+  addPressInfo(m, pi);
   String out;
   serializeJson(d, out);
   rtSendQuiet(out);
@@ -895,7 +1254,7 @@ void joinPresenceChannel()
   rtSend(msg);
 }
 
-void trackPresence(const char *busy = "")
+void trackPresence(const char *busy = "", const PressInfo *pi = nullptr)
 {
   JsonDocument d;
   d["topic"] = CHAN_PRESENCE;
@@ -910,6 +1269,7 @@ void trackPresence(const char *busy = "")
   m["showing"] = chunkBuf; // "" = display is clear
   if (busy[0])
     m["busy"] = busy; // e.g. "answer": socket closes for a while on purpose
+  addPressInfo(m, pi);
   String out;
   serializeJson(d, out);
   rtSend(out);
@@ -980,6 +1340,7 @@ void handleDeviceUpdate(JsonDocument &doc)
 
   if (strcmp(ps, pairedStudent) == 0)
     return; // e.g. our own status update — pairing unchanged
+  clockSyncDue = true; // v8.0: e.g. paired to TEST01 for a latency test: sync first
 
   if (ps[0])
   {
@@ -989,6 +1350,7 @@ void handleDeviceUpdate(JsonDocument &doc)
   else
   {
     Serial.println("[PAIR] Unpaired");
+    sessionRunning = false; // v8.0
     if (chunkLen > 0)
       clearDisplay(); // no longer controlled by a session — drop the coils
     PLAY(SND_UNPAIRED);
@@ -1020,6 +1382,39 @@ void handleCommand(JsonDocument &doc)
 
   const char *chunk = row["payload"]["chunk"];
   const char *ctype = row["command_type"] | "display_chunk";
+  const unsigned long rxMs = wsMsgAtMs; // v8.0: C3, when this message arrived
+  const char *cmdId = row["id"] | "";
+  lastCmdAt = millis();
+
+  // ── v8.0: latency test answer (admin only, see migration 30) ──
+  // Runs from loop(): it closes the Realtime connection, which can't be
+  // done inside this callback.
+  if (strcmp(ctype, "latency_test_answer") == 0)
+  {
+    JsonObject p = row["payload"];
+    const char *pid = p["press_id"] | "";
+    const char *clip = p["clip_id"] | "";
+    const char *url = p["clip_url"] | "";
+    if (ptest.active)
+    {
+      Serial.println("[TEST] A test answer is already waiting - this one is ignored");
+      return;
+    }
+    if (strlen(pid) != 36 || !clip[0] || !url[0])
+    {
+      Serial.println("[TEST] latency_test_answer without press_id / clip_id / clip_url - ignored");
+      return;
+    }
+    ptest.active = true;
+    strlcpy(ptest.pressId, pid, sizeof(ptest.pressId));
+    strlcpy(ptest.clipId, clip, sizeof(ptest.clipId));
+    strlcpy(ptest.sw, p["session_word_id"] | "", sizeof(ptest.sw));
+    strlcpy(ptest.cmdId, cmdId, sizeof(ptest.cmdId));
+    ptest.url = url;
+    ptest.rxMs = rxMs;
+    Serial.printf("[TEST] Test answer queued: clip '%s'\n", ptest.clipId);
+    return;
+  }
 
   // ── KILL-SWITCH (also used for session events) ─────────────
   if (!chunk || !chunk[0])
@@ -1035,6 +1430,12 @@ void handleCommand(JsonDocument &doc)
       PLAY(SND_RESUMED);
     else if (strcmp(ctype, "session_finished") == 0)
       PLAY(SND_FINISHED);
+    // v8.0: session state for idle telemetry (a plain clear changes nothing)
+    if (strcmp(ctype, "session_started") == 0 || strcmp(ctype, "session_resumed") == 0)
+      sessionRunning = true;
+    else if (strcmp(ctype, "session_paused") == 0 || strcmp(ctype, "session_finished") == 0)
+      sessionRunning = false;
+    queueCountsIfDirty(); // v8.0: the word was cleared: its counts so far
     return;
   }
 
@@ -1053,6 +1454,7 @@ void handleCommand(JsonDocument &doc)
   if (chunkLen == 0)
   {
     clearDisplay();
+    queueCountsIfDirty(); // v8.0
     return;
   }
 
@@ -1096,10 +1498,40 @@ void handleCommand(JsonDocument &doc)
 
   strlcpy(curWordId, row["payload"]["session_word_id"] | "", sizeof(curWordId));
 
+  sessionRunning = true; // v8.0: a word arrived (also after a reboot mid-session)
+
+  // v8.0: counters follow the session word; a new word starts new counts
+  // (the outgoing word's counts are queued once the new dots are up)
+  WordCounts outgoing = {};
+  bool sendOutgoing = false;
+  if (strcmp(curWordId, cnt.sw) != 0)
+  {
+    if (cnt.sw[0] && cnt.dirty)
+    {
+      outgoing = cnt;
+      sendOutgoing = true;
+    }
+    memset(&cnt, 0, sizeof(cnt));
+    strlcpy(cnt.sw, curWordId, sizeof(cnt.sw));
+  }
+
   PLAY(SND_NEWWORD); // sound first ("a new word is ready")...
   energized = true;
   energizedAt = millis(); // 60s firmware timer starts per new chunk
   showChunk();            // ...then pins; loop() drops to hold power 100 ms later
+
+  // v8.0: C3 / C4 (last dot of this part is up), queued for later
+  const unsigned long upMs = millis();
+  if (cmdId[0])
+  {
+    TItem it = tiNew(TI_COMMAND);
+    strlcpy(it.id, cmdId, sizeof(it.id));
+    it.t[0] = epochAt(rxMs);
+    it.t[1] = epochAt(upMs);
+    tqPush(it);
+  }
+  if (sendOutgoing)
+    queueCounts(outgoing);
 }
 
 void onWsEvent(WStype_t type, uint8_t *payload, size_t length)
@@ -1115,6 +1547,8 @@ void onWsEvent(WStype_t type, uint8_t *payload, size_t length)
     cmdRejoinTries = 0;
     hbAwaiting = false;
     rtDownSince = 0;
+    lastCmdAt = millis(); // v8.0: idle telemetry waits for a quiet stretch after this
+    wsUpAt = millis();    // v8.0: ...and gives the app time to re-send its word first
     wsClient.setReconnectInterval(1000); // back to quick reconnects (after an answer upload)
     Serial.println("\n[RT] Connected to Supabase Realtime!");
     {
@@ -1178,7 +1612,8 @@ void onWsEvent(WStype_t type, uint8_t *payload, size_t length)
 
   case WStype_TEXT:
   {
-    hbAwaiting = false; // anything from the server proves the link is alive
+    wsMsgAtMs = millis(); // v8.0: C3 for a command (before parsing)
+    hbAwaiting = false;   // anything from the server proves the link is alive
 #ifdef DEBUG_LOG
     Serial.printf("← Supabase: %.*s\n", (int)length, (char *)payload);
 #endif
@@ -1243,6 +1678,29 @@ void onWsEvent(WStype_t type, uint8_t *payload, size_t length)
                       (const char *)(doc["payload"]["message"] | ""));
         scheduleCmdRejoin(event);
       }
+      break;
+    }
+
+    // v8.0: who else is online (for active_devices). The full list comes
+    // on every (re)join, then only the changes.
+    if (strcmp(event, "presence_state") == 0 || strcmp(event, "presence_diff") == 0)
+    {
+      if (strcmp(doc["topic"] | "", CHAN_PRESENCE) != 0)
+        break;
+      if (event[9] == 's')
+      { // presence_state
+        peerCount = 0;
+        for (JsonPair kv : doc["payload"].as<JsonObject>())
+          peerAdjust(kv.key().c_str(), kv.value()["metas"].size());
+      }
+      else
+      {
+        for (JsonPair kv : doc["payload"]["joins"].as<JsonObject>())
+          peerAdjust(kv.key().c_str(), kv.value()["metas"].size());
+        for (JsonPair kv : doc["payload"]["leaves"].as<JsonObject>())
+          peerAdjust(kv.key().c_str(), -(int)kv.value()["metas"].size());
+      }
+      peersKnown = true;
       break;
     }
 
@@ -1522,6 +1980,8 @@ size_t recordWhileHeld()
 }
 
 void finishAnswer(int code, const String &resp); // defined below
+bool telemetryWindow(WiFiClientSecure *reuse, bool withClock); // v8.0, defined below
+bool clockSyncOverdue(unsigned long limitMs);                   // v8.0, defined below
 
 void uploadAnswer(size_t dataBytes)
 {
@@ -1613,11 +2073,18 @@ bool readLine(WiFiClientSecure &c, String &line, unsigned long deadline)
 }
 
 // Reads the HTTP response; returns the status code (−1 on failure)
-int readResponse(WiFiClientSecure &c, String &body, unsigned long timeoutMs)
+// v8.0: skipBlank = the connection was used before (keep-alive): skip the
+// empty line a chunked response leaves behind. Off = exactly as in v7.9.
+int readResponse(WiFiClientSecure &c, String &body, unsigned long timeoutMs, bool skipBlank = false)
 {
   unsigned long deadline = millis() + timeoutMs;
   String line;
-  if (!readLine(c, line, deadline) || !line.startsWith("HTTP/"))
+  if (!readLine(c, line, deadline))
+    return -1;
+  for (int i = 0; skipBlank && i < 3 && line.length() == 0; i++)
+    if (!readLine(c, line, deadline))
+      return -1;
+  if (!line.startsWith("HTTP/"))
     return -1;
   int code = line.substring(9, 12).toInt();
 
@@ -1697,9 +2164,11 @@ void finishAnswer(int code, const String &resp)
         Serial.println("[ANS] Correct - dots down, coils rest");
         clearDisplay();
       }
+      resultSoundMs = millis(); // v8.0: T11
       PLAY(SND_CORRECT);
       return;
     }
+    resultSoundMs = millis(); // v8.0: T11
     if (strcmp(result, "wrong") == 0)
       PLAY(SND_WRONG);
     else if (strcmp(result, "review") == 0)
@@ -1717,17 +2186,52 @@ void finishAnswer(int code, const String &resp)
   }
   else
   {
-    PLAY(SND_ERROR); // upload / network / server problem
+    resultSoundMs = millis(); // v8.0: T11
+    PLAY(SND_ERROR);          // upload / network / server problem
     if (chunkLen > 0)
       Serial.println("[ANS] Upload failed - dots stay up, try again");
   }
 }
 
+// v8.0: after an answer, queue what grade-answer can't know: release (T4),
+// end of upload (T5) and the result sound (T11). answer_started too when
+// grade-answer may never have seen the press (no HTTP 200), so the press
+// still shows up (LT-08: answers without a verdict).
+void queueAnswerTiming(const char *pressId, const char *sw, int64_t pressAt, uint8_t active,
+                       unsigned long releaseMs, unsigned long uploadDoneMs, unsigned long resultMs,
+                       bool startedToo)
+{
+  if (startedToo)
+  {
+    TItem s = tiNew(TI_STARTED);
+    strlcpy(s.id, pressId, sizeof(s.id));
+    strlcpy(s.sw, sw, sizeof(s.sw));
+    s.t[0] = pressAt;
+    s.active = active;
+    tqPush(s);
+  }
+  TItem it = tiNew(TI_TIMING);
+  strlcpy(it.id, pressId, sizeof(it.id));
+  strlcpy(it.sw, sw, sizeof(it.sw));
+  it.t[0] = releaseMs ? epochAt(releaseMs) : 0;
+  it.t[1] = uploadDoneMs ? epochAt(uploadDoneMs) : 0;
+  it.t[2] = resultMs ? epochAt(resultMs) : 0;
+  it.active = active;
+  tqPush(it);
+}
+
 // Hold ANSWER → record and upload at the same time → grade.
-void streamAnswer()
+// v8.0: pressMs = when ANSWER went down (millis), for T1
+void streamAnswer(unsigned long pressMs)
 {
   String wordId = curWordId; // the word being answered
-  PLAY(SND_REC_ON);          // "I'm listening" — speak after the beep
+  // v8.0: this press (before anything else, so T1 is the press itself)
+  char pressId[37];
+  makeUuid(pressId);
+  const int64_t pressAt = epochAt(pressMs); // T1 (0 = clock not set)
+  const uint8_t active = activeDevices();
+  unsigned long releaseMs = 0;
+  PLAY(SND_REC_ON); // "I'm listening" — speak after the beep
 
   ringOverflow = false;
   micPeak = 0;
@@ -1750,7 +2254,10 @@ void streamAnswer()
       if (!relSince)
         relSince = millis();
       else if (millis() - relSince >= RELEASE_MS)
+      {
         released = true;
+        releaseMs = relSince; // v8.0: T4 = the moment it was let go
+      }
     }
     else
       relSince = 0;
@@ -1763,8 +2270,10 @@ void streamAnswer()
 
   // Tell the app we're going quiet on purpose, then free the realtime
   // connection's memory for the upload (it reconnects by itself).
-  trackPresence("answer");
-  sendAlive("answer");
+  // v8.0: the same message carries the press (press_id, press_at, word)
+  const PressInfo pi = {pressId, pressAt, wordId.c_str(), false};
+  trackPresence("answer", &pi);
+  sendAlive("answer", &pi);
   delay(30);
   rtPaused = true;
   wsClient.disconnect();
@@ -1776,14 +2285,18 @@ void streamAnswer()
 
   if (ok)
   {
+    String pressHdr = String("x-press-id: ") + pressId + "\r\n";
+    if (pressAt) // no clock: no x-press-at (grade-answer stores clock_synced = false)
+      pressHdr += "x-press-at: " + i64s(pressAt) + "\r\n";
     String req = String("POST /functions/v1/grade-answer?device=") + deviceId +
                  (wordId.length() ? String("&sw=") + wordId : String("")) + " HTTP/1.1\r\n" +
                  "Host: " SUPABASE_HOST "\r\n"
                  "Authorization: Bearer " SUPABASE_KEY "\r\n"
-                 "apikey: " SUPABASE_KEY "\r\n" DEVICE_SECRET_HEADER
+                 "apikey: " SUPABASE_KEY "\r\n" DEVICE_SECRET_HEADER +
+                 pressHdr + // v8.0: x-press-id / x-press-at
                  "Content-Type: audio/wav\r\n"
                  "Transfer-Encoding: chunked\r\n"
-                 "Connection: close\r\n\r\n";
+                 "Connection: keep-alive\r\n\r\n"; // v8.0: reused for telemetry after the result
     ok = client.print(req) == req.length();
     uint8_t wav[44];
     writeWavHeader(wav, (uint32_t)SAMPLE_RATE * 2 * MAX_ANSWER_SEC); // server fixes the sizes
@@ -1800,6 +2313,8 @@ void streamAnswer()
     if (micOn && (checkRelease() || millis() - t0 >= (unsigned long)MAX_ANSWER_SEC * 1000))
     {
       hitLimit = !released;
+      if (hitLimit)
+        releaseMs = millis(); // v8.0: T4 = the time limit
       micOn = false;
       delay(60); // let the mic task store its last block
     }
@@ -1844,7 +2359,12 @@ void streamAnswer()
   {
     client.stop();
     rtPaused = false; // a later drop is a real drop again
+    resultSoundMs = millis(); // v8.0: T11 (the error sound)
     PLAY(SND_ERROR);
+    // v8.0: the answer never reached the server: record it as lost (sent later)
+    if (ms >= MIN_REC_MS)
+      queueAnswerTiming(pressId, wordId.c_str(), pressAt, active, releaseMs, 0, resultSoundMs, true);
+    lastAnswerEndAt = millis();
     return;
   }
   if (ms < MIN_REC_MS)
@@ -1853,18 +2373,30 @@ void streamAnswer()
     rtPaused = false;
     Serial.println("[ANS] Too short — hold ANSWER while speaking");
     PLAY(SND_ERROR);
+    COUNT(taps); // v8.0
+    lastAnswerEndAt = millis();
     return;
   }
 
   client.print("0\r\n\r\n"); // end of the chunked upload
+  const unsigned long uploadDoneMs = millis(); // v8.0: T5
+  COUNT(holds);                                // v8.0
   String resp;
   int code = readResponse(client, resp, 25000);
+  finishAnswer(code, resp); // result sound (T11) — before any telemetry
+
+  // v8.0: timing + counts, sent on the same connection while Realtime is
+  // still closed for this answer (never delays the grade or its sound)
+  queueAnswerTiming(pressId, wordId.c_str(), pressAt, active, releaseMs, uploadDoneMs, resultSoundMs, code != 200);
+  queueCountsIfDirty();
+  if (code > 0)
+    telemetryWindow(&client, clockSyncOverdue(CLOCK_SYNC_AFTER_ANSWER_MS));
   client.stop();
   rtPaused = false;
-  finishAnswer(code, resp);
+  lastAnswerEndAt = millis();
 }
 
-void handleAnswerButton()
+void handleAnswerButton(unsigned long pressMs)
 {
   if (!recBuf)
   {
@@ -1884,7 +2416,7 @@ void handleAnswerButton()
       oeHoldPower();
       devState = HOLDING;
     }
-    streamAnswer();
+    streamAnswer(pressMs);
   }
 #else
   else
@@ -1906,6 +2438,740 @@ void handleAnswerButton()
   btnAnswer.stable = btnAnswer.raw = RELEASED_LVL(btnAnswer); // re-arm cleanly
   ansIrqAt = 0; // presses (and bounces) during the answer are done with
   ansIrqBusy = false;
+}
+
+// ═════════════════════════════════════════════════════════════
+// v8.0: TELEMETRY + CLOCK SYNC (device-telemetry v1)
+// Only ever runs while the Realtime connection is closed (the ESP32 can't
+// hold two secure connections): right after an answer, or in an idle
+// window. Short timeouts; a failure backs off for a minute and never
+// touches grading.
+// ═════════════════════════════════════════════════════════════
+#define TEL_CONNECT_S 5         // secure connection set-up
+#define TEL_REPLY_MS 6000       // a batch reply
+#define CLOCK_REPLY_MS 3000     // a clock sync reply
+#define TEL_BACKOFF_MS 60000UL  // after a failure
+#define TEL_MAX_TRIES 3         // then the batch is dropped
+#define IDLE_QUIET_MS 8000UL    // idle window: no command for this long...
+#define IDLE_QUEUE_IN_SESSION 10 // ...and no session running, unless this many items wait
+#define IDLE_AFTER_ANSWER_MS 16000UL // ...and this long after an answer (the app
+                                     // treats a rejoin < 15 s after one as "after an answer")
+#define IDLE_MIN_GAP_MS 30000UL // at most one idle window per 30 s
+#define IDLE_AFTER_CONNECT_MS 10000UL // after (re)connecting the app may re-send its word
+
+bool clockSyncOverdue(unsigned long limitMs)
+{
+  return lastClockSyncAt == 0 || millis() - lastClockSyncAt >= limitMs;
+}
+
+// One POST to device-telemetry on an open connection (kept open after).
+// Returns the HTTP status, −1 on a network failure.
+int telemetryPost(WiFiClientSecure &c, const String &body, String &resp, unsigned long timeoutMs)
+{
+  String req = String("POST /functions/v1/device-telemetry?device=") + deviceId + " HTTP/1.1\r\n"
+               "Host: " SUPABASE_HOST "\r\n"
+               "Authorization: Bearer " SUPABASE_KEY "\r\n"
+               "apikey: " SUPABASE_KEY "\r\n" DEVICE_SECRET_HEADER
+               "Content-Type: application/json\r\n"
+               "Connection: keep-alive\r\n"
+               "Content-Length: " +
+               String(body.length()) + "\r\n\r\n";
+  if (c.print(req) != req.length() || c.print(body) != body.length())
+    return -1;
+  return readResponse(c, resp, timeoutMs, true);
+}
+
+// The connection of one telemetry window. It starts on the answer's own
+// connection (reuse) when there is one. If the server has closed that one,
+// even if the device hasn't noticed yet, the request fails at once and is
+// sent again, once, on a new connection. Safe: every device-telemetry write
+// can be repeated.
+struct TelConn
+{
+  WiFiClientSecure *reuse = nullptr;
+  WiFiClientSecure own;
+  WiFiClientSecure *c = nullptr;
+
+  bool openNew()
+  {
+    own.stop();
+    own.setInsecure();
+    own.setHandshakeTimeout(TEL_CONNECT_S);
+    c = &own;
+    return own.connect(SUPABASE_HOST, 443);
+  }
+
+  // retried = this request went over a new connection after the reused one
+  // failed (its timing includes a handshake: a clock sample is thrown away)
+  int post(const String &body, String &resp, unsigned long timeoutMs, bool &retried)
+  {
+    retried = false;
+    if (!c && reuse && reuse->connected())
+      c = reuse;
+    else if (!c || !c->connected())
+    {
+      if (!openNew())
+        return -1;
+    }
+    int code = telemetryPost(*c, body, resp, timeoutMs);
+    if (code < 0 && c == reuse)
+    {
+      Serial.println("[TEL] The answer's connection was closed by the server - using a new one");
+      retried = true;
+      if (!openNew())
+        return -1;
+      code = telemetryPost(*c, body, resp, timeoutMs);
+    }
+    return code;
+  }
+};
+
+// NTP-style clock sync with the server: CLOCK_SAMPLES round trips, t0
+// taken after the connection is up. Every sample is sent (the server picks
+// the lowest round trip, migration 31). If the device clock was never set
+// (no NTP), the first reply sets it from the server's time.
+// LT-01: nothing here is tuned to pass; the round trips are what they are.
+// Returns false if no sample could be taken.
+bool clockSyncRun(TelConn &tc)
+{
+  int got = 0;
+  double bestRtt = -1, bestOff = 0;
+  for (int attempt = 0; attempt < CLOCK_SAMPLES + 2 && got < CLOCK_SAMPLES; attempt++)
+  {
+    const unsigned long m0 = millis();
+    const int64_t t0 = nowEpochMs();
+    String body = String("{\"firmware_version\":\"" FW_VERSION "\",\"items\":[{\"type\":\"clock_sync\",\"t0\":") +
+                  (t0 ? i64s(t0) : String("null")) + "}]}";
+    String resp;
+    bool retried;
+    const int code = tc.post(body, resp, CLOCK_REPLY_MS, retried);
+    const int64_t t3 = nowEpochMs();
+    const unsigned long m3 = millis();
+    if (code != 200)
+    {
+      Serial.printf("[CLK] Server sync failed (HTTP %d)\n", code);
+      break;
+    }
+    if (retried)
+      continue; // its round trip includes a new connection: not a fair sample
+    JsonDocument d;
+    if (deserializeJson(d, resp))
+      break;
+    const int64_t t1 = d["clock"]["t1"] | (int64_t)0;
+    const int64_t t2 = d["clock"]["t2"] | (int64_t)0;
+    if (t1 <= 0 || t2 < t1)
+      break;
+    if (!t0)
+    { // no NTP yet: take the server's time (best guess: half the round trip)
+      const int64_t est = t2 + ((int64_t)(m3 - m0) - (t2 - t1)) / 2;
+      struct timeval tv;
+      tv.tv_sec = (time_t)(est / 1000);
+      tv.tv_usec = (suseconds_t)((est % 1000) * 1000);
+      settimeofday(&tv, nullptr);
+      clockFromServer = true;
+      Serial.println("[CLK] No NTP yet - clock set from the server's time");
+      continue;
+    }
+    const double off = ((double)(t1 - t0) + (double)(t2 - t3)) / 2.0; // server − device
+    const double rtt = (double)(t3 - t0) - (double)(t2 - t1);
+    Serial.printf("[CLK] Sample %d: offset %.1f ms, round trip %.0f ms (error +/- %.0f ms)\n",
+                  got + 1, off, rtt, rtt / 2);
+    TItem it = tiNew(TI_CLOCK);
+    it.t[0] = t0;
+    it.t[1] = t1;
+    it.t[2] = t2;
+    it.t[3] = t3;
+    tqPush(it);
+    if (bestRtt < 0 || rtt < bestRtt)
+    {
+      bestRtt = rtt;
+      bestOff = off;
+    }
+    got++;
+  }
+  if (got)
+  {
+    clockOffsetMs = bestOff;
+    clockRttMs = bestRtt;
+    lastClockSyncAt = millis();
+    if (!lastClockSyncAt)
+      lastClockSyncAt = 1;
+    clockSyncDue = false;
+    Serial.printf("[CLK] Server sync: offset %.1f ms, best round trip %.0f ms of %d (clock from %s)\n",
+                  bestOff, bestRtt, got, ntpSynced ? "NTP" : clockFromServer ? "the server" : "?");
+  }
+  return got > 0;
+}
+
+void tiToJson(JsonObject o, const TItem &it)
+{
+  const bool press = it.type == TI_STARTED || it.type == TI_TIMING;
+  switch (it.type)
+  {
+  case TI_STARTED:
+    o["type"] = "answer_started";
+    o["press_id"] = it.id;
+    if (it.t[0])
+      o["press_at"] = it.t[0];
+    o["firmware_version"] = FW_VERSION;
+    break;
+  case TI_TIMING:
+    o["type"] = "answer_timing";
+    o["press_id"] = it.id;
+    if (it.t[0])
+      o["release_at"] = it.t[0];
+    if (it.t[1])
+      o["upload_done_at"] = it.t[1];
+    if (it.t[2])
+      o["device_result_at"] = it.t[2];
+    break;
+  case TI_COUNTS:
+    o["type"] = "button_counts";
+    o["session_word_id"] = it.sw;
+    o["next_presses"] = it.n[0];
+    o["back_presses"] = it.n[1];
+    o["edge_presses"] = it.n[2];
+    o["page_changes"] = it.n[3];
+    o["answer_taps"] = it.n[4];
+    o["answer_holds"] = it.n[5];
+    return;
+  case TI_COMMAND:
+    o["type"] = "command_timing";
+    o["command_id"] = it.id;
+    if (it.t[0])
+      o["device_received_at"] = it.t[0];
+    if (it.t[1])
+      o["displayed_at"] = it.t[1];
+    break;
+  case TI_CLOCK:
+    o["type"] = "clock_sync_result";
+    o["t0"] = it.t[0];
+    o["t1"] = it.t[1];
+    o["t2"] = it.t[2];
+    o["t3"] = it.t[3];
+    return;
+  }
+  if (press && it.sw[0])
+    o["session_word_id"] = it.sw; // lets device-telemetry create the press if grade-answer never saw it
+  if (it.rssi)
+    o["rssi_dbm"] = (int)it.rssi;
+  if (it.active)
+    o["active_devices"] = (int)it.active;
+  if (press && it.rtt >= 0)
+  {
+    o["clock_offset_ms"] = roundf(it.offset * 10) / 10;
+    o["clock_rtt_ms"] = roundf(it.rtt);
+  }
+  if (press && !it.synced)
+    o["clock_synced"] = false;
+}
+
+// Sends the whole queue as one batch (≤ 32 items; device-telemetry takes 50).
+// Returns false if it should back off.
+bool telemetrySendQueue(TelConn &tc)
+{
+  if (tqLen == 0 && !droppedCmd && !droppedOther)
+    return true;
+  const int count = tqLen;
+  String body;
+  {
+    JsonDocument doc;
+    doc["firmware_version"] = FW_VERSION;
+    if (droppedCmd || droppedOther)
+    { // items the full queue had to drop (not stored by device-telemetry v1)
+      doc["dropped"]["command_timing"] = droppedCmd;
+      doc["dropped"]["other"] = droppedOther;
+    }
+    JsonArray items = doc["items"].to<JsonArray>();
+    for (int i = 0; i < count; i++)
+      tiToJson(items.add<JsonObject>(), tq[i]);
+    serializeJson(doc, body);
+  }
+  String resp;
+  bool retried;
+  const int code = tc.post(body, resp, TEL_REPLY_MS, retried);
+  body = "";
+  auto dropSent = [&]()
+  {
+    memmove(&tq[0], &tq[count], (tqLen - count) * sizeof(TItem));
+    tqLen -= count;
+    tqTries = 0;
+  };
+  if (code == 200)
+  {
+    int refused = 0;
+    JsonDocument r;
+    if (!deserializeJson(r, resp))
+      for (JsonObject x : r["results"].as<JsonArray>())
+        if (!(x["ok"] | false))
+        {
+          refused++;
+          Serial.printf("[TEL] Item %d (%s) refused: %s\n", (int)(x["i"] | -1),
+                        (const char *)(x["type"] | "?"), (const char *)(x["error"] | "?"));
+        }
+    dropSent(); // refused items are not sent again (bad data / not this device's)
+    droppedCmd = droppedOther = 0;
+    Serial.printf("[TEL] Sent %d item(s), %d refused\n", count, refused);
+    return true;
+  }
+  if (code >= 400 && code < 500)
+  { // refused as a whole (e.g. 403 device secret): sending again won't help
+    Serial.printf("[TEL] Batch refused (HTTP %d) - %d item(s) dropped: %s\n", code, count, resp.c_str());
+    dropSent();
+    return false;
+  }
+  // 503 (a database write failed) or no answer: try again later
+  if (++tqTries >= TEL_MAX_TRIES)
+  {
+    Serial.printf("[TEL] Batch failed %d times (HTTP %d) - %d item(s) dropped\n", tqTries, code, count);
+    dropSent();
+  }
+  else
+    Serial.printf("[TEL] Batch not sent (HTTP %d) - will try again\n", code);
+  return false;
+}
+
+// A telemetry window: optional clock sync, then the queue. reuse = an
+// open connection to the same host (the answer's), else a new one.
+bool telemetryWindow(WiFiClientSecure *reuse, bool withClock)
+{
+  if (telFailedAt && millis() - telFailedAt < TEL_BACKOFF_MS)
+    return false; // failed recently: not now
+  const bool queued = tqLen || droppedCmd || droppedOther;
+  if (!queued && !withClock)
+    return true;
+  if (WiFi.status() != WL_CONNECTED)
+    return false;
+
+  const unsigned long start = millis();
+  TelConn tc;
+  tc.reuse = reuse;
+  const bool clockOk = withClock ? clockSyncRun(tc) : true;
+  bool ok = telemetrySendQueue(tc); // nothing queued = ok without sending
+  if (!queued && !clockOk)
+    ok = false; // a clock sync alone that failed: back off too
+  if (!ok)
+    Serial.println("[TEL] Telemetry not sent - trying again later");
+  tc.own.stop(); // the answer's connection (reuse) is closed by its owner
+  telFailedAt = ok ? 0 : (millis() ? millis() : 1);
+  Serial.printf("[TEL] Window %lu ms%s\n", millis() - start, ok ? "" : " (failed, backing off 60 s)");
+  return ok;
+}
+
+// Idle window from loop(): no dots up, no command for 8 s, and either no
+// session running (paused, finished, or none since boot) or at least 10
+// items waiting. In a running session the answers' own windows normally
+// carry everything, so a word sent by the teacher is rarely at risk.
+// Announced like an answer ("busy"), so the app doesn't re-send a word
+// that the device dropped on purpose (e.g. after a correct answer).
+void idleTelemetryTick(unsigned long now)
+{
+  const bool clockWanted = clockSyncDue || clockSyncOverdue(CLOCK_SYNC_EVERY_MS);
+  if (!tqLen && !droppedCmd && !droppedOther && !clockWanted)
+    return;
+  if (sessionRunning && tqLen < IDLE_QUEUE_IN_SESSION)
+    return;
+  if (!wsConnected || !cmdReady || !presenceReady || rtPaused || ptest.active)
+    return;
+  if (chunkLen > 0 || energized) // NEVER while dots are up
+    return;
+  if (now - lastCmdAt < IDLE_QUIET_MS || now - wsUpAt < IDLE_AFTER_CONNECT_MS)
+    return;
+  if (lastAnswerEndAt && now - lastAnswerEndAt < IDLE_AFTER_ANSWER_MS)
+    return;
+  if (lastIdleFlushAt && now - lastIdleFlushAt < IDLE_MIN_GAP_MS)
+    return;
+  if (telFailedAt && now - telFailedAt < TEL_BACKOFF_MS)
+    return;
+  if (WiFi.status() != WL_CONNECTED)
+    return;
+  lastIdleFlushAt = now;
+  Serial.printf("[TEL] Idle window: %d item(s)%s%s\n", tqLen, clockWanted ? " + clock sync" : "",
+                sessionRunning ? " (session running, queue full enough)" : "");
+  trackPresence("sync");
+  sendAlive("sync");
+  delay(30);
+  rtPaused = true; // planned: keep everything, reconnect after
+  wsClient.disconnect();
+  delay(50);
+  telemetryWindow(nullptr, clockWanted);
+  rtPaused = false; // Realtime reconnects by itself (wsClient.loop)
+}
+
+// ═════════════════════════════════════════════════════════════
+// v8.0: LATENCY TEST ANSWER (admin only, Latency Test Mode)
+// The clip comes from the private latency-clips bucket (signed URL), is
+// kept in LittleFS on the existing "spiffs" partition (no partition change),
+// and is streamed to grade-answer at real-time speed, exactly like a held
+// ANSWER: same request, same result sound, same dots behaviour after.
+// ═════════════════════════════════════════════════════════════
+#define CLIP_DIR "/clips"
+#define CLIP_MAX_DATA (5UL * SAMPLE_RATE * 2) // 5 s, 16 kHz mono 16-bit
+#define CLIP_MAX_FILE (CLIP_MAX_DATA + 4096)  // + header and extra chunks
+#define CLIP_MAX_FILES 8
+#define CLIP_URL_PREFIX "https://" SUPABASE_HOST "/storage/v1/object/sign/latency-clips/"
+
+bool clipIdOk(const char *s)
+{
+  size_t n = strlen(s);
+  if (n == 0 || n > 40)
+    return false;
+  for (size_t i = 0; i < n; i++)
+    if (!isalnum((unsigned char)s[i]) && s[i] != '-' && s[i] != '_')
+      return false;
+  return true;
+}
+
+// Clips are /clips/<8-digit sequence>_<clip id>.wav (lowest = oldest).
+// Returns the path of clip `id` ("" = not cached); counts the clips.
+String clipFind(const char *id, int &count, String &oldest, uint32_t &nextSeq)
+{
+  String found;
+  count = 0;
+  oldest = "";
+  nextSeq = 1;
+  uint32_t oldestSeq = UINT32_MAX;
+  File dir = LittleFS.open(CLIP_DIR);
+  if (!dir || !dir.isDirectory())
+  {
+    LittleFS.mkdir(CLIP_DIR);
+    return found;
+  }
+  for (File f = dir.openNextFile(); f; f = dir.openNextFile())
+  {
+    String name = f.name();
+    f.close();
+    int slash = name.lastIndexOf('/');
+    if (slash >= 0)
+      name = name.substring(slash + 1);
+    if (name.length() < 14 || name.charAt(8) != '_' || !name.endsWith(".wav"))
+      continue;
+    const uint32_t seq = (uint32_t)name.substring(0, 8).toInt();
+    const String cid = name.substring(9, name.length() - 4);
+    count++;
+    if (seq >= nextSeq)
+      nextSeq = seq + 1;
+    if (seq < oldestSeq)
+    {
+      oldestSeq = seq;
+      oldest = String(CLIP_DIR "/") + name;
+    }
+    if (cid == id)
+      found = String(CLIP_DIR "/") + name;
+  }
+  dir.close();
+  return found;
+}
+
+// A 16 kHz mono 16-bit PCM WAV of 0.1–5 s: where its samples are
+bool clipParse(File &f, uint32_t &dataOff, uint32_t &dataLen)
+{
+  auto u16 = [](const uint8_t *p) { return (uint16_t)(p[0] | p[1] << 8); };
+  auto u32 = [](const uint8_t *p) { return (uint32_t)p[0] | (uint32_t)p[1] << 8 | (uint32_t)p[2] << 16 | (uint32_t)p[3] << 24; };
+  uint8_t h[12];
+  const uint32_t size = f.size();
+  f.seek(0);
+  if (f.read(h, 12) != 12 || memcmp(h, "RIFF", 4) != 0 || memcmp(h + 8, "WAVE", 4) != 0)
+    return false;
+  bool fmtOk = false;
+  uint32_t pos = 12;
+  while (pos + 8 <= size)
+  {
+    uint8_t c[8];
+    f.seek(pos);
+    if (f.read(c, 8) != 8)
+      return false;
+    const uint32_t len = u32(c + 4);
+    pos += 8;
+    if (memcmp(c, "fmt ", 4) == 0)
+    {
+      uint8_t fm[16];
+      if (len < 16 || f.read(fm, 16) != 16)
+        return false;
+      fmtOk = u16(fm) == 1 && u16(fm + 2) == 1 && u32(fm + 4) == SAMPLE_RATE && u16(fm + 14) == 16;
+      if (!fmtOk)
+      {
+        Serial.printf("[TEST] Clip is format %u, %u channel(s), %u Hz, %u-bit: needs PCM, mono, 16000 Hz, 16-bit\n",
+                      u16(fm), u16(fm + 2), (unsigned)u32(fm + 4), u16(fm + 14));
+        return false;
+      }
+    }
+    else if (memcmp(c, "data", 4) == 0)
+    {
+      if (!fmtOk)
+        return false;
+      dataOff = pos;
+      dataLen = len > size - pos ? size - pos : len;
+      dataLen &= ~1u;
+      return dataLen >= SAMPLE_RATE * 2 / 10 && dataLen <= CLIP_MAX_DATA;
+    }
+    pos += len + (len & 1);
+  }
+  return false;
+}
+
+// Downloads clip `id` into LittleFS (Realtime must be closed). Makes room
+// first: at most CLIP_MAX_FILES clips, oldest removed.
+bool clipDownload(const String &url, const char *id, String &path)
+{
+  int count;
+  String oldest;
+  uint32_t seq;
+  clipFind(id, count, oldest, seq);
+  while (count > 0 && (count >= CLIP_MAX_FILES ||
+                       LittleFS.totalBytes() - LittleFS.usedBytes() < CLIP_MAX_FILE + 8192))
+  {
+    Serial.printf("[TEST] Removing the oldest clip %s\n", oldest.c_str());
+    LittleFS.remove(oldest);
+    clipFind(id, count, oldest, seq);
+  }
+
+  // Short timeouts: http.GET() blocks without feeding the loop watchdog (30 s)
+  WiFiClientSecure c;
+  c.setInsecure();
+  c.setHandshakeTimeout(5);
+  HTTPClient http;
+  http.setConnectTimeout(5000);
+  http.setTimeout(5000);
+  wdtFeed();
+  if (!http.begin(c, url))
+    return false;
+  const int code = http.GET();
+  const int len = http.getSize();
+  if (code != 200 || len < 44 || len > (int)CLIP_MAX_FILE)
+  {
+    Serial.printf("[TEST] Clip download refused: HTTP %d, %d bytes (max %u)\n", code, len, (unsigned)CLIP_MAX_FILE);
+    http.end();
+    return false;
+  }
+  File f = LittleFS.open(CLIP_DIR "/tmp.wav", "w");
+  if (!f)
+  {
+    http.end();
+    return false;
+  }
+  WiFiClient *s = http.getStreamPtr();
+  uint8_t buf[1024];
+  int got = 0;
+  const unsigned long deadline = millis() + 20000;
+  while (got < len && (long)(deadline - millis()) > 0)
+  {
+    const int av = s->available();
+    if (av > 0)
+    {
+      const int n = s->read(buf, av > (int)sizeof(buf) ? sizeof(buf) : av);
+      if (n > 0)
+      {
+        if (f.write(buf, n) != (size_t)n)
+          break;
+        got += n;
+      }
+    }
+    else if (!http.connected())
+      break;
+    else
+    {
+      coilSafetyTick();
+      delay(2);
+    }
+  }
+  f.close();
+  http.end();
+  if (got != len)
+  {
+    Serial.printf("[TEST] Clip download incomplete (%d of %d bytes)\n", got, len);
+    LittleFS.remove(CLIP_DIR "/tmp.wav");
+    return false;
+  }
+  uint32_t off, dl;
+  File t = LittleFS.open(CLIP_DIR "/tmp.wav", "r");
+  const bool wavOk = t && clipParse(t, off, dl);
+  if (t)
+    t.close();
+  if (!wavOk)
+  {
+    Serial.println("[TEST] Clip is not a 16 kHz mono 16-bit PCM WAV of 0.1-5 s - not kept");
+    LittleFS.remove(CLIP_DIR "/tmp.wav");
+    return false;
+  }
+  char name[80];
+  snprintf(name, sizeof(name), CLIP_DIR "/%08u_%s.wav", (unsigned)seq, id);
+  if (!LittleFS.rename(CLIP_DIR "/tmp.wav", name))
+    return false;
+  path = name;
+  Serial.printf("[TEST] Clip saved: %s (%d bytes, %u ms)\n", name, len, (unsigned)(dl / 2 * 1000 / SAMPLE_RATE));
+  return true;
+}
+
+void runLatencyTest()
+{
+  PendingTest t = ptest;
+  ptest.active = false;
+  ptest.url = "";
+  Serial.printf("\n[TEST] Latency test answer: clip '%s'\n", t.clipId);
+  const uint8_t active = activeDevices();
+  unsigned long t1Ms = 0, t4Ms = 0, t5Ms = 0;
+  int64_t pressAt = 0;
+  int code = -1;
+  String resp;
+
+  bool ok = clipIdOk(t.clipId) && t.url.startsWith(CLIP_URL_PREFIX);
+  if (!ok)
+    Serial.println("[TEST] Bad clip id, or the URL isn't a latency-clips signed URL - not run");
+
+  if (devState == PUNCHING)
+  { // as for an answer: no full power while busy
+    oeHoldPower();
+    devState = HOLDING;
+  }
+  // Like an answer: tell the app we're going quiet on purpose, close Realtime
+  const PressInfo pi = {t.pressId, 0, t.sw, true};
+  trackPresence("answer", &pi);
+  sendAlive("answer", &pi);
+  delay(30);
+  rtPaused = true;
+  wsClient.disconnect();
+  delay(50);
+
+  if (t.cmdId[0])
+  { // C3 of the test command (no dots for it)
+    TItem it = tiNew(TI_COMMAND);
+    strlcpy(it.id, t.cmdId, sizeof(it.id));
+    it.t[0] = epochAt(t.rxMs);
+    it.active = active;
+    tqPush(it);
+  }
+
+  File f;
+  uint32_t dataOff = 0, dataLen = 0;
+  String path;
+  bool fsOn = false;
+  if (ok)
+  {
+    fsOn = ok = LittleFS.begin(true); // formats the partition the first time
+    if (!ok)
+      Serial.println("[TEST] LittleFS didn't start");
+  }
+  if (ok)
+  {
+    int count;
+    String oldest;
+    uint32_t seq;
+    path = clipFind(t.clipId, count, oldest, seq);
+    if (path.length())
+      Serial.printf("[TEST] Clip cached: %s\n", path.c_str());
+    else
+    {
+      Serial.println("[TEST] Downloading the clip...");
+      ok = clipDownload(t.url, t.clipId, path);
+    }
+  }
+  if (ok)
+  {
+    f = LittleFS.open(path, "r");
+    ok = f && clipParse(f, dataOff, dataLen);
+    if (!ok)
+    {
+      Serial.println("[TEST] Cached clip unreadable - removed");
+      if (f)
+        f.close();
+      LittleFS.remove(path);
+    }
+  }
+
+  WiFiClientSecure client;
+  if (ok)
+  {
+    client.setInsecure();
+    client.setHandshakeTimeout(10);
+    ok = client.connect(SUPABASE_HOST, 443);
+    if (!ok)
+      Serial.println("[TEST] Could not open the upload connection");
+  }
+  if (ok)
+  {
+    t1Ms = millis(); // T1: streaming starts
+    pressAt = epochAt(t1Ms);
+    String pressHdr = String("x-press-id: ") + t.pressId + "\r\n";
+    if (pressAt)
+      pressHdr += "x-press-at: " + i64s(pressAt) + "\r\n";
+    String req = String("POST /functions/v1/grade-answer?device=") + deviceId +
+                 (t.sw[0] ? String("&sw=") + t.sw : String("")) + " HTTP/1.1\r\n" +
+                 "Host: " SUPABASE_HOST "\r\n"
+                 "Authorization: Bearer " SUPABASE_KEY "\r\n"
+                 "apikey: " SUPABASE_KEY "\r\n" DEVICE_SECRET_HEADER +
+                 pressHdr +
+                 "Content-Type: audio/wav\r\n"
+                 "Transfer-Encoding: chunked\r\n"
+                 "Connection: keep-alive\r\n\r\n";
+    ok = client.print(req) == req.length();
+    uint8_t wav[44];
+    writeWavHeader(wav, (uint32_t)SAMPLE_RATE * 2 * MAX_ANSWER_SEC); // as for a real answer
+    ok = ok && sendChunk(client, wav, sizeof(wav));
+  }
+  if (ok)
+  {
+    // Real time: each 4 KB (128 ms of audio) goes once it would have been
+    // recorded, as the mic path does. The recording buffer is free now.
+    uint8_t *buf = recBuf ? recBuf + 44 : (uint8_t *)malloc(4096);
+    if (!buf)
+      ok = false;
+    f.seek(dataOff);
+    uint32_t sent = 0;
+    while (ok && sent < dataLen)
+    {
+      const uint32_t n = dataLen - sent < 4096 ? dataLen - sent : 4096;
+      const unsigned long due = t1Ms + (unsigned long)((uint64_t)(sent + n) / 2 * 1000 / SAMPLE_RATE);
+      while ((long)(millis() - due) < 0)
+      {
+        coilSafetyTick();
+        delay(2);
+      }
+      if (f.read(buf, n) != n)
+      {
+        ok = false;
+        break;
+      }
+      ok = sendChunk(client, buf, n);
+      sent += n;
+    }
+    if (buf && !recBuf)
+      free(buf);
+    t4Ms = t1Ms + (unsigned long)((uint64_t)dataLen / 2 * 1000 / SAMPLE_RATE); // the "release"
+    if (!ok)
+      Serial.println("[TEST] Upload interrupted");
+  }
+  if (f)
+    f.close();
+  if (fsOn)
+    LittleFS.end(); // give its memory back
+
+  if (ok)
+  {
+    PLAY(SND_REC_OFF);         // as after a real answer ("got it, checking..")
+    client.print("0\r\n\r\n"); // end of the chunked upload
+    t5Ms = millis();
+    code = readResponse(client, resp, 25000);
+    finishAnswer(code, resp); // result sound (T11) and dots, as for a real answer
+  }
+  else
+  {
+    client.stop();
+    resultSoundMs = millis();
+    PLAY(SND_ERROR);
+  }
+
+  // Test answers don't count in the button counters
+  queueAnswerTiming(t.pressId, t.sw, pressAt, active, t4Ms, t5Ms, resultSoundMs, code != 200);
+  telemetryWindow(code > 0 ? &client : nullptr, clockSyncOverdue(CLOCK_SYNC_AFTER_ANSWER_MS));
+  client.stop();
+  rtPaused = false;
+  lastAnswerEndAt = millis();
+  ansIrqAt = 0; // presses during the test are done with
+  ansIrqBusy = false;
+  if (t1Ms)
+    Serial.printf("[TEST] Done: clip %lu ms, T1 to result sound %lu ms (HTTP %d)\n",
+                  t4Ms - t1Ms, resultSoundMs - t1Ms, code);
 }
 
 // ═════════════════════════════════════════════════════════════
@@ -2264,7 +3530,8 @@ void setup()
 
   Serial.begin(115200);
   delay(500);
-  Serial.println("\n=== BRAILLE D.O.T.S. v7.9 (voice + sound) — Supabase Realtime ===");
+  Serial.println("\n=== BRAILLE D.O.T.S. " FW_VERSION " (voice + sound) — Supabase Realtime ===");
+  Serial.printf("[BOOT] Firmware %s for %s\n", FW_VERSION, DEVICE_CODE);
   {
     esp_reset_reason_t why = esp_reset_reason();
     const char *txt = why == ESP_RST_POWERON  ? "power on"
@@ -2305,6 +3572,7 @@ void setup()
   if (wantSetup)
     Serial.println("[WiFi] NEXT + BACK held → opening the Wi-Fi setup page");
   connectWiFi(wantSetup);
+  clockStart(); // v8.0: NTP in the background (no waiting)
 
   // ── Register device (get UUID, set status = connected) ─────
   Serial.printf("\n[DEV] Pairing code: %s\n", DEVICE_CODE);
@@ -2338,6 +3606,8 @@ void setup()
                 isDown(btnNext) ? "PRESSED" : "released",
                 isDown(btnBack) ? "PRESSED" : "released",
                 isDown(btnAnswer) ? "PRESSED" : "released");
+  Serial.printf("[MEM] free %u, largest block %u (end of setup)\n",
+                (unsigned)ESP.getFreeHeap(), (unsigned)ESP.getMaxAllocHeap());
   Serial.println("[CMD] Waiting for commands...\n");
   loopWdtStart();
 }
@@ -2386,6 +3656,7 @@ void pageWord(int dir) // +1 = NEXT, -1 = BACK
   int target = partIdx + dir;
   if (target < 0 || target >= partCount)
   {
+    COUNT(edge);    // v8.0
     PLAY(SND_EDGE); // already at the first / last part
     // Re-raise (handy if a pin dropped), but not when NEXT/BACK is being
     // mashed: every re-raise is another full-power punch on all its dots.
@@ -2402,6 +3673,7 @@ void pageWord(int dir) // +1 = NEXT, -1 = BACK
   PLAY(SND_PAGE);
   if (!showPart(target))
     return;
+  COUNT(page); // v8.0: a real part change
   // Only a real page change goes to the app log. A message for every press
   // (even ignored ones) flooded Realtime, which dropped the connection and
   // froze the buttons for a few seconds while the ESP32 reconnected.
@@ -2525,13 +3797,16 @@ void loop()
   if (buttonPressed(btnNext))
   {
     Serial.println("[BTN] NEXT");
+    COUNT(next); // v8.0: every press, also ones the 300 ms limit ignores
     pageWord(+1);
   }
   if (buttonPressed(btnBack))
   {
     Serial.println("[BTN] BACK");
+    COUNT(back); // v8.0
     pageWord(-1);
   }
+  const unsigned long irqPressAt = ansIrqAt; // v8.0: the press edge, for T1
   bool answerNow = buttonPressed(btnAnswer);
   if (!answerNow && ansIrqAt && millis() - ansIrqAt >= BTN_STABLE_MS)
   { // v7.5: the interrupt saw a press that the loop missed while busy
@@ -2545,6 +3820,7 @@ void loop()
     {
       Serial.println("[BTN] ANSWER tapped while busy - hold it while speaking");
       PLAY(SND_HOLD);
+      COUNT(taps); // v8.0
     }
     ansIrqAt = 0;
     ansIrqBusy = false;
@@ -2552,13 +3828,24 @@ void loop()
   if (answerNow)
   {
     Serial.println("[BTN] ANSWER");
+    // v8.0: T1 = the interrupt's press edge if it's recent, else the
+    // debounced press (which is BTN_STABLE_MS after the edge)
+    const unsigned long nowMs = millis();
+    const unsigned long pressMs = (irqPressAt && nowMs - irqPressAt < 5000) ? irqPressAt : nowMs - BTN_STABLE_MS;
     ansIrqAt = 0;
     ansIrqBusy = false;
-    handleAnswerButton();
+    handleAnswerButton(pressMs);
   }
+
+  // ── v8.0: a latency test answer from the admin ────────────
+  if (ptest.active)
+    runLatencyTest();
 
   // ── Wi-Fi sharing: answer a nearby device asking (v7.6) ───
   shareTick();
+
+  // ── v8.0: telemetry when idle (never with dots up) ────────
+  idleTelemetryTick(millis());
 
   // ── Punch → hold, heat budget, 60 s timer ─────────────────
   coilSafetyTick();

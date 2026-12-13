@@ -1209,5 +1209,284 @@ await check("26: changing only the message logs nothing; the SQL editor can swit
   });
 }
 
+// ── 30 answer timing, button counts, clock syncs, latency tests ─────────────
+{
+  const S30A = "30a00000-0000-0000-0000-000000000000", S30B = "30b00000-0000-0000-0000-000000000000";
+  const W30A = "30a10000-0000-0000-0000-000000000000", W30B = "30b10000-0000-0000-0000-000000000000";
+  const PA = "30aa0000-0000-0000-0000-000000000000", PB = "30bb0000-0000-0000-0000-000000000000";
+  const ANA = "a1000000-0000-0000-0000-000000000000", BEA = "b1000000-0000-0000-0000-000000000000";
+  const DEV1 = "de100000-0000-0000-0000-000000000000", DEV2 = "de200000-0000-0000-0000-000000000000";
+  const DEV3 = "de300030-0000-0000-0000-000000000000"; // its own free device (DOTS-0030)
+  const CMD = "30cc0000-0000-0000-0000-000000000000";
+  const C30 = "30c50000-0000-0000-0000-000000000000"; // a learner of A, for the restore test
+  const mig30 = readdirSync(migDir).find((f) => f.includes("answer_timing"));
+  const T = (ms) => `to_timestamp(${ms} / 1000.0)`;
+  const base = Date.now() - 60000;
+  const denied = /permission denied|row-level security/;
+
+  await check("30: setup: a session + word + timing row for A and for B, a timed command", async () => {
+    await as(null, null, `insert into devices (id, device_code, status) values ('${DEV3}', 'DOTS-0030', 'offline')`);
+    await as(null, null, `insert into sessions (id, teacher_id, name, status) values
+      ('${S30A}', '${A}', 's30a', 'in_progress'), ('${S30B}', '${B}', 's30b', 'in_progress')`);
+    await as(null, null, `insert into session_words (id, session_id, word, order_index) values
+      ('${W30A}', '${S30A}', 'CAT', 0), ('${W30B}', '${S30B}', 'BEE', 0)`);
+    // T1 … T11 a known number of ms apart
+    await as(null, null, `insert into answer_timings (press_id, session_id, session_word_id, student_id, device_id,
+        press_at, press_event_received_at, release_at, upload_done_at, function_received_at, audio_received_at,
+        stt_started_at, stt_finished_at, result_saved_at, app_press_seen_at, app_result_seen_at, device_result_at, result)
+      values ('${PA}', '${S30A}', '${W30A}', '${ANA}', '${DEV1}',
+        ${T(base)}, ${T(base + 300)}, ${T(base + 2000)}, ${T(base + 2100)}, ${T(base + 250)}, ${T(base + 2150)},
+        ${T(base + 2200)}, ${T(base + 2840)}, ${T(base + 2900)}, null, null, ${T(base + 3300)}, 'correct'),
+      ('${PB}', '${S30B}', '${W30B}', '${BEA}', '${DEV2}', ${T(base)}, null, null, null, null, null, null, null, null, null, null, null, 'wrong')`);
+    await as(null, null, `insert into word_button_counts (session_id, session_word_id, student_id, device_id, next_presses, back_presses)
+      values ('${S30A}', '${W30A}', '${ANA}', '${DEV1}', 4, 2), ('${S30B}', '${W30B}', '${BEA}', '${DEV2}', 1, 0)`);
+    await as(null, null, `insert into device_commands (id, device_id, session_id, command_type, payload, created_at,
+        app_sent_at, device_received_at, displayed_at)
+      values ('${CMD}', '${DEV1}', '${S30A}', 'display_chunk', '{"word":"CAT","chunk":"CAT","chunk_index":0}', ${T(base + 100)},
+        ${T(base)}, ${T(base + 250)}, ${T(base + 412)})`);
+  });
+
+  await check("30: new columns: sessions.is_test false for every existing row, device_commands timing columns null", async () => {
+    eq((await as(null, null, `select count(*)::int as n from sessions where is_test`)).rows, [{ n: 0 }], "is_test");
+    eq((await as(null, null, `select count(*)::int as n from device_commands where id <> '${CMD}' and displayed_at is not null`)).rows, [{ n: 0 }], "cmd");
+  });
+
+  await check("30: answer_timing_metrics computes every duration", async () => {
+    const r = (await as(A, "authenticated", `select * from answer_timing_metrics where press_id = '${PA}'`)).rows[0];
+    const got = {};
+    for (const k of ["press_to_feedback_ms", "recording_ms", "upload_tail_ms", "answer_to_verdict_device_ms", "backend_ms",
+      "function_total_ms", "stt_ms", "press_to_server_ms", "word_length", "is_test"]) got[k] = typeof r[k] === "bigint" ? Number(r[k]) : r[k];
+    eq(got, { press_to_feedback_ms: 3300, recording_ms: 2000, upload_tail_ms: 100, answer_to_verdict_device_ms: 1300,
+      backend_ms: 750, function_total_ms: 2650, stt_ms: 640, press_to_server_ms: 300, word_length: 3, is_test: false }, "metrics");
+  });
+
+  await check("30: command_latency_metrics: C4−C1 412, C3−C2 150, C4−C2 312, C4−C3 162, C2−C1 100", async () => {
+    const r = (await as(A, "authenticated", `select word_to_dots_ms, command_delivery_ms, send_to_dots_ms, dots_raise_ms, app_to_server_ms
+      from command_latency_metrics where command_id = '${CMD}'`)).rows[0];
+    eq(Object.values(r).map(Number), [412, 150, 312, 162, 100], "metrics");
+  });
+
+  await check("30: teacher A reads only A's rows (tables and views); B only B's; the admin both", async () => {
+    const q = (u, t) => as(u, "authenticated", `select count(*)::int as n from ${t} where session_id in ('${S30A}', '${S30B}')`).then((r) => r.rows[0].n);
+    for (const t of ["answer_timings", "word_button_counts", "answer_timing_metrics"]) {
+      eq([await q(A, t), await q(B, t), await q(D, t)], [1, 1, 2], t);
+    }
+    eq((await as(B, "authenticated", `select count(*)::int as n from answer_timings where press_id = '${PA}'`)).rows, [{ n: 0 }], "B can't see A's press");
+  });
+
+  await check("30: anon can't read the new tables or views", async () => {
+    for (const t of ["answer_timings", "word_button_counts", "device_clock_syncs", "latency_test_runs", "answer_timing_metrics", "command_latency_metrics"]) {
+      await expectError(as(null, "anon", `select * from ${t}`), /permission denied/);
+    }
+  });
+
+  await check("30: anon and teachers can't insert / update / delete the new tables", async () => {
+    for (const role of ["anon", "authenticated"]) {
+      const u = role === "anon" ? null : A;
+      await expectError(as(u, role, `insert into answer_timings (press_id, session_id) values (gen_random_uuid(), '${S30A}')`), denied);
+      await expectError(as(u, role, `update answer_timings set result = 'wrong' where press_id = '${PA}'`), denied);
+      await expectError(as(u, role, `delete from answer_timings where press_id = '${PA}'`), denied);
+      await expectError(as(u, role, `insert into word_button_counts (session_id, session_word_id, student_id) values ('${S30A}', '${W30A}', '${ANA}')`), denied);
+      await expectError(as(u, role, `update word_button_counts set next_presses = 99`), denied);
+      await expectError(as(u, role, `insert into device_clock_syncs (device_id, t0_client, t1_server, t2_server, t3_client) values ('${DEV1}', now(), now(), now(), now())`), denied);
+      await expectError(as(u, role, `insert into latency_test_runs (session_id) values ('${S30A}')`), denied);
+    }
+    await expectError(as(D, "authenticated", `update answer_timings set result = 'wrong'`), denied); // admins read only
+    eq((await as(null, null, `select result from answer_timings where press_id = '${PA}'`)).rows, [{ result: "correct" }], "unchanged");
+  });
+
+  await check("30: mark_timing_seen: owner sets T3 / T10 once; another teacher's press → 42501; unknown → false", async () => {
+    const seen = (u, p, k, at) => as(u, "authenticated", `select public.mark_timing_seen('${p}', '${k}', ${at}) as ok`).then((r) => r.rows[0].ok);
+    eq(await seen(A, PA, "press", T(base + 450)), true, "press");
+    eq(await seen(A, PA, "press", T(base + 999)), false, "second press call");
+    eq(await seen(A, PA, "result", T(base + 3100)), true, "result");
+    await expectError(seen(B, PA, "press", "null"), /Not your session/);
+    await expectError(seen(D, PA, "press", "null"), /Not your session/); // admin doesn't own it either
+    eq(await seen(A, "30ff0000-0000-0000-0000-000000000000", "press", "null"), false, "unknown press");
+    await expectError(seen(A, PA, "other", "null"), /kind must be/);
+    await expectError(as(null, "anon", `select public.mark_timing_seen('${PA}', 'press')`), /permission denied/);
+    const r = (await as(A, "authenticated", `select press_to_dashboard_ms, result_to_dashboard_ms, answer_to_verdict_app_ms, press_to_verdict_app_ms
+      from answer_timing_metrics where press_id = '${PA}'`)).rows[0];
+    eq(Object.values(r).map(Number), [450, 200, 1100, 3100], "T3−T1, T10−T9, T10−T4, T10−T1");
+  });
+
+  await check("30: clock syncs: server_time(), record_phone_clock_sync, device sync; corrected metrics use them", async () => {
+    const st = (await as(A, "authenticated", `select public.server_time() as t`)).rows[0].t;
+    if (!(st.t2 >= st.t1 && Math.abs(st.t1 - Date.now()) < 60000)) throw new Error("server_time " + JSON.stringify(st));
+    await expectError(as(null, "anon", `select public.server_time()`), /permission denied/);
+    const b = base; // phone: offset ((100)+(80))/2 = 90, rtt 30 − 10 = 20
+    await as(A, "authenticated", `select public.record_phone_clock_sync(${b}, ${b + 100}, ${b + 110}, ${b + 30}, '${S30A}')`);
+    await expectError(as(B, "authenticated", `select public.record_phone_clock_sync(${b}, ${b + 100}, ${b + 110}, ${b + 30}, '${S30A}')`), /Not your session/);
+    await expectError(as(A, "authenticated", `select public.record_phone_clock_sync(0, ${b + 100}, ${b + 110}, 30)`), /out of range/);
+    // device: offset ((−40)+(−140))/2 = −90 (device 90 ms ahead), rtt 120 − 20 = 100
+    await as(null, null, `insert into device_clock_syncs (source, device_id, t0_client, t1_server, t2_server, t3_client)
+      values ('device', '${DEV1}', ${T(b + 40)}, ${T(b)}, ${T(b + 20)}, ${T(b + 160)})`);
+    eq((await as(A, "authenticated", `select offset_ms, rtt_ms from device_clock_syncs where user_id = '${A}'`)).rows, [{ offset_ms: 90, rtt_ms: 20 }], "phone row");
+    eq((await as(A, "authenticated", `select count(*)::int as n from device_clock_syncs where source = 'device'`)).rows, [{ n: 0 }], "teacher doesn't read device syncs");
+    const r = (await as(A, "authenticated", `select device_clock_offset_ms, device_clock_error_ms, phone_clock_offset_ms, phone_clock_error_ms,
+        press_to_dashboard_corrected_ms, answer_to_verdict_app_corrected_ms, press_to_server_corrected_ms, result_to_dashboard_corrected_ms
+      from answer_timing_metrics where press_id = '${PA}'`)).rows[0];
+    // 450 + 90 + 90, 1100 + 90 + 90, 300 + 90, 200 + 90
+    eq(Object.values(r).map(Number), [-90, 50, 90, 10, 630, 1280, 390, 290], "corrected");
+    const c = (await as(A, "authenticated", `select word_to_dots_corrected_ms, command_delivery_corrected_ms from command_latency_metrics where command_id = '${CMD}'`)).rows[0];
+    eq(Object.values(c).map(Number), [232, 60], "412 − 90 − 90, 150 − 90");
+  });
+
+  await check("31: latency_device_clock: lowest rtt in ± 6 h wins over nearest; then nearest; lone slow sync still used", async () => {
+    const b = base;
+    const clock = async (dev, at) => (await as(null, null,
+      `select offset_ms, rtt_ms from public.latency_device_clock('${dev}', ${T(at)})`)).rows;
+    // DEV1 already has the b sync above (offset −90, rtt 100). Add a slow sync
+    // (rtt 2000) right at p_at, and an equally good one (rtt 100) further away.
+    const ids = (await as(null, null, `insert into device_clock_syncs (source, device_id, t0_client, t1_server, t2_server, t3_client) values
+        ('device', '${DEV1}', ${T(b + 59000)}, ${T(b + 60000)}, ${T(b + 60000)}, ${T(b + 61000)}),
+        ('device', '${DEV1}', ${T(b + 120000)}, ${T(b + 120050)}, ${T(b + 120050)}, ${T(b + 120100)}),
+        ('device', '${DEV1}', ${T(b + 8 * 3600e3)}, ${T(b + 8 * 3600e3)}, ${T(b + 8 * 3600e3)}, ${T(b + 8 * 3600e3 + 10)}),
+        ('device', '${DEV2}', ${T(b + 1000)}, ${T(b + 1500)}, ${T(b + 1500)}, ${T(b + 3000)})
+      returning id`)).rows.map((r) => `'${r.id}'`).join(",");
+    try {
+      eq(await clock(DEV1, b + 60000), [{ offset_ms: -90, rtt_ms: 100 }], "rtt 100 beats the rtt 2000 sync at p_at");
+      eq(await clock(DEV1, b + 110000), [{ offset_ms: 0, rtt_ms: 100 }], "equal rtt: the nearer one");
+      eq(await clock(DEV2, b), [{ offset_ms: -500, rtt_ms: 2000 }], "only a slow sync: still used");
+      eq(await clock(DEV1, b - 7 * 3600e3), [], "nothing in ± 6 h");
+      // the 8 h sync (rtt 10) is outside the window of b + 60 s, so not chosen
+      eq(Number((await as(A, "authenticated", `select device_clock_offset_ms from answer_timing_metrics where press_id = '${PA}'`)).rows[0].device_clock_offset_ms), -90, "view");
+    } finally {
+      await as(null, null, `delete from device_clock_syncs where id in (${ids})`);
+    }
+  });
+
+  await check("32: latency-clips bucket: private; only an admin uploads and reads", async () => {
+    eq((await as(null, null, `select public, file_size_limit from storage.buckets where id = 'latency-clips'`)).rows,
+      [{ public: false, file_size_limit: 524288 }], "bucket");
+    const ins = (who, role, name) => as(who, role, `insert into storage.objects (bucket_id, name) values ('latency-clips', '${name}')`);
+    await ins(D, "authenticated", "t32/cat.wav");
+    await expectError(ins(A, "authenticated", "t32/teacher.wav"), denied);
+    await expectError(ins(null, "anon", "t32/anon.wav"), denied);
+    const n = async (who, role) => (await as(who, role, `select count(*)::int as n from storage.objects where bucket_id = 'latency-clips'`)).rows[0].n;
+    eq([await n(D, "authenticated"), await n(A, "authenticated"), await n(null, "anon")], [1, 0, 0], "read: admin / teacher / anon");
+    await as(null, null, `delete from storage.objects where bucket_id = 'latency-clips'`);
+  });
+
+  await check("30: get_latency_summary: owner and admin yes, another teacher no", async () => {
+    const s = (await as(A, "authenticated", `select public.get_latency_summary('${S30A}') as s`)).rows[0].s;
+    eq([s.metrics.press_to_feedback_ms.median, s.metrics.stt_ms.median, s.metrics.word_to_dots_ms.median, s.avg_next_per_word, s.students.length],
+      [3300, 640, 232, 4, 1], "summary");
+    await as(D, "authenticated", `select public.get_latency_summary('${S30A}')`);
+    await expectError(as(B, "authenticated", `select public.get_latency_summary('${S30A}')`), /Not your session/);
+  });
+
+  await check("30: get_latency_stats: admin only; n / mean / median / p90 / min / max / sd", async () => {
+    await expectError(as(A, "authenticated", `select * from public.get_latency_stats('{}')`), /Only an admin/);
+    await as(null, null, `insert into answer_timings (press_id, session_id, student_id, device_id, press_at, device_result_at)
+      values (gen_random_uuid(), '${S30A}', '${ANA}', '${DEV1}', ${T(base)}, ${T(base + 4300)})`);
+    const r = (await as(D, "authenticated", `select * from public.get_latency_stats('{"session_id":"${S30A}"}') where metric = 'press_to_feedback_ms'`)).rows[0];
+    eq([r.n, r.mean, r.median, r.p90, r.min, r.max, r.sd], [2, 3800, 3800, 4200, 3300, 4300, 707.1], "stats");
+    eq((await as(D, "authenticated", `select count(*)::int as n from public.get_latency_stats('{"is_test":true}')`)).rows, [{ n: 0 }], "is_test filter");
+  });
+
+  await check("30: E1 latency_test_answer: teacher refused, other types still fine, unknown type refused", async () => {
+    await expectError(as(A, "authenticated", `insert into device_commands (device_id, session_id, command_type, payload)
+      values ('${DEV1}', '${S30A}', 'latency_test_answer', '{}')`), /row-level security/);
+    const ok = await as(A, "authenticated", `insert into device_commands (device_id, session_id, command_type, payload)
+      values ('${DEV1}', '${S30A}', 'session_paused', '{"chunk":""}') returning id`);
+    await as(null, null, `delete from device_commands where id = '${ok.rows[0].id}'`);
+    await expectError(as(null, null, `insert into device_commands (device_id, command_type) values ('${DEV1}', 'bogus')`), /check constraint/);
+  });
+
+  await check("30: E3 a teacher can't mark a session as a test (insert or update), other edits still work", async () => {
+    await expectError(as(A, "authenticated", `update sessions set is_test = true where id = '${S30A}'`), /Only an admin/);
+    await expectError(as(A, "authenticated", `update sessions set latency_test_type = 'dots' where id = '${S30A}'`), /Only an admin/);
+    await expectError(as(A, "authenticated", `insert into sessions (teacher_id, name, is_test) values ('${A}', 'x', true)`), /Only an admin/);
+    eq((await as(A, "authenticated", `update sessions set name = 's30a renamed' where id = '${S30A}' returning is_test`)).rows, [{ is_test: false }], "rename");
+  });
+
+  let testSession;
+  await check("30: create_latency_test_session: non-admin refused; device in an unfinished session refused", async () => {
+    await expectError(as(A, "authenticated", `select public.create_latency_test_session('${DEV3}')`), /Only an admin/);
+    await as(null, null, `insert into session_students (session_id, student_id) values ('${S30A}', '${ANA}')`);
+    await expectError(as(D, "authenticated", `select public.create_latency_test_session('${DEV1}')`), /isn't finished \(in_progress\)/);
+    eq((await as(null, null, `select paired_student_id from devices where id = '${DEV1}'`)).rows, [{ paired_student_id: ANA }], "untouched");
+    await expectError(as(D, "authenticated", `select public.create_latency_test_session('${DEV3}', 'nope')`), /test type/);
+  });
+
+  await check("30: create → TEST01 test session, device paired to TEST01, previous learner kept, logged", async () => {
+    await as(null, null, `insert into students (id, teacher_id, full_name) values ('${C30}', '${A}', 'B07')`);
+    await as(null, null, `update devices set paired_student_id = '${C30}' where id = '${DEV3}'`);
+    const r = (await as(D, "authenticated", `select public.create_latency_test_session('${DEV3}', 'answer') as r`)).rows[0].r;
+    testSession = r.session_id;
+    eq(r.previous_student_id, C30, "previous");
+    const s = (await as(null, null, `select s.teacher_id, s.is_test, s.latency_test_type, st.full_name, d.paired_student_id = st.id as paired
+      from sessions s join session_students ss on ss.session_id = s.id join students st on st.id = ss.student_id
+      join devices d on d.id = '${DEV3}' where s.id = '${testSession}'`)).rows;
+    eq(s, [{ teacher_id: D, is_test: true, latency_test_type: "answer", full_name: "TEST01", paired: true }], "session");
+    const log = (await as(null, null, `select message from system_logs where event = 'latency_test_started' and session_id = '${testSession}'`)).rows;
+    eq(log, [{ message: "Latency test (answer) started on DOTS-0030: paired to TEST01, was B07" }], "log");
+    await expectError(as(D, "authenticated", `select public.create_latency_test_session('${DEV3}')`), /already in a latency test/);
+  });
+
+  await check("30: admin can send latency_test_answer to the TEST01 device; teachers never see the test session", async () => {
+    await as(D, "authenticated", `insert into device_commands (device_id, session_id, command_type, payload)
+      values ('${DEV3}', '${testSession}', 'latency_test_answer', '{"press_id":"x"}')`);
+    eq((await as(A, "authenticated", `select count(*)::int as n from sessions where id = '${testSession}'`)).rows, [{ n: 0 }], "A");
+    eq((await as(A, "authenticated", `select count(*)::int as n from students where full_name = 'TEST01'`)).rows, [{ n: 0 }], "A students");
+    eq((await as(A, "authenticated", `select count(*)::int as n from teacher_student_stats(null) where full_name = 'TEST01'`)).rows, [{ n: 0 }], "A stats");
+  });
+
+  await check("30: end_latency_test_session: non-admin refused; restores B07, finishes the session, logs; again = stored outcome", async () => {
+    await expectError(as(A, "authenticated", `select public.end_latency_test_session('${testSession}')`), /Only an admin/);
+    const r = (await as(D, "authenticated", `select public.end_latency_test_session('${testSession}') as r`)).rows[0].r;
+    eq([r.outcome, r.already_ended], ["restored", false], "outcome");
+    eq((await as(null, null, `select paired_student_id from devices where id = '${DEV3}'`)).rows, [{ paired_student_id: C30 }], "paired back");
+    eq((await as(null, null, `select status from sessions where id = '${testSession}'`)).rows, [{ status: "finished" }], "finished");
+    eq((await as(null, null, `select message from system_logs where event = 'latency_test_ended' and session_id = '${testSession}'`)).rows,
+      [{ message: "Latency test ended on DOTS-0030: paired back to B07" }], "log");
+    const again = (await as(D, "authenticated", `select public.end_latency_test_session('${testSession}') as r`)).rows[0].r;
+    eq([again.outcome, again.already_ended], ["restored", true], "again");
+  });
+
+  await check("30: end leaves the device unpaired when the learner got another device meanwhile", async () => {
+    const r = (await as(D, "authenticated", `select public.create_latency_test_session('${DEV3}', 'dots') as r`)).rows[0].r;
+    await as(null, null, `update devices set paired_student_id = '${C30}' where id = '${DEV2}'`);
+    const e = (await as(D, "authenticated", `select public.end_latency_test_session('${r.session_id}') as r`)).rows[0].r;
+    eq(e.outcome, "not_restored_learner_has_device", "outcome");
+    eq((await as(null, null, `select paired_student_id from devices where id = '${DEV3}'`)).rows, [{ paired_student_id: null }], "unpaired");
+    await as(null, null, `update devices set paired_student_id = '${BEA}' where id = '${DEV2}'`);
+    await as(null, null, `update devices set paired_student_id = null where id = '${DEV3}'`);
+    await as(null, null, `delete from sessions where id = '${r.session_id}'`);
+  });
+
+  await check("30: E2 speech_grading_agreement leaves out a reviewed test session", async () => {
+    const agree = () => as(D, "authenticated", `select * from public.speech_grading_agreement()`).then((r) => r.rows[0]);
+    const before = await agree();
+    await as(null, null, `update sessions set reviewed_at = now() where id = '${testSession}'`);
+    await as(null, null, `insert into word_attempts (student_id, session_id, word, is_correct, graded_by)
+      select ss.student_id, '${testSession}', 'CAT', true, 'auto' from session_students ss where ss.session_id = '${testSession}'`);
+    eq(await agree(), before, "unchanged");
+    await as(null, null, `update sessions set is_test = false where id = '${testSession}'`);
+    eq((await agree()).reviewed_sessions, before.reviewed_sessions + 1, "counted once not a test");
+    await as(null, null, `update sessions set is_test = true where id = '${testSession}'`);
+  });
+
+  await check("30: runs again without changing anything", async () => {
+    const pol = () => as(null, null, `select count(*)::int as n from pg_policies where tablename in
+      ('answer_timings','word_button_counts','device_clock_syncs','latency_test_runs','device_commands')`).then((r) => r.rows[0].n);
+    const n = await pol();
+    await db.exec(readFileSync(join(migDir, mig30), "utf8"));
+    eq(await pol(), n, "policies");
+    eq((await as(null, null, `select count(*)::int as n from answer_timings where session_id = '${S30A}'`)).rows, [{ n: 2 }], "rows kept");
+    eq((await as(null, null, `select count(*)::int as n from pg_constraint where conname = 'device_commands_command_type_check' and not convalidated`)).rows, [{ n: 1 }], "check NOT VALID");
+  });
+
+  // tidy up (sessions cascade to timings, counts, runs, session words)
+  testSession ??= "00000000-0000-0000-0000-000000000000";
+  await as(null, null, `delete from device_clock_syncs`);
+  await as(null, null, `delete from device_commands where session_id in ('${S30A}', '${S30B}', '${testSession}')`);
+  await as(null, null, `delete from sessions where id in ('${S30A}', '${S30B}', '${testSession}')`);
+  await as(null, null, `delete from session_students where session_id in ('${S30A}', '${S30B}', '${testSession}')`);
+  await as(null, null, `delete from students where id = '${C30}' or full_name = 'TEST01'`);
+  await as(null, null, `delete from devices where id = '${DEV3}'`);
+}
+
 console.log(failures ? `\n${failures} FAILED` : "\nall passed");
 process.exit(failures ? 1 : 0);
