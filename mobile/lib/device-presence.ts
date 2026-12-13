@@ -105,6 +105,56 @@ function noteAnswering(deviceId: string, info: Info) {
   });
 }
 
+// ── Latency Test Mode (admin): test answers, kept apart from the events
+// above so the teacher screens never see them ──
+export type TestAnsweringEvent = { deviceId: string; pressId: string; receivedAt: number };
+const testListeners = new Set<(e: TestAnsweringEvent) => void>();
+const seenTestPresses: string[] = [];
+
+function noteTestAnswering(deviceId: string, info: Info) {
+  if (info.busy !== "answer" || !info.press_id || !info.test) return;
+  if (seenTestPresses.includes(info.press_id)) return;
+  seenTestPresses.push(info.press_id);
+  if (seenTestPresses.length > SEEN_PRESSES_MAX) seenTestPresses.shift();
+  const e = { deviceId, pressId: info.press_id, receivedAt: Date.now() };
+  testListeners.forEach((fn) => {
+    try {
+      fn(e);
+    } catch (err) {
+      console.warn("test answer listener failed:", err);
+    }
+  });
+}
+
+/** Admin Test Mode: a device started a latency test answer (busy "answer", test: true). */
+export function onTestAnswering(fn: (e: TestAnsweringEvent) => void) {
+  testListeners.add(fn);
+  return () => {
+    testListeners.delete(fn);
+  };
+}
+
+export type DeviceSnapshot = {
+  id: string;
+  code: string;
+  online: boolean;
+  busy: string;
+  syncEndedAt: number;
+  answerEndedAt: number;
+};
+
+/** What the app knows about one device right now (null: never heard from it). */
+export function deviceSnapshot(deviceId: string): DeviceSnapshot | null {
+  const d = devs.get(deviceId);
+  if (!d) return null;
+  return { id: deviceId, code: d.code, online: d.online, busy: d.busy, syncEndedAt: d.syncEndedAt, answerEndedAt: d.answerEndedAt };
+}
+
+/** Every device heard from in this app run. */
+export function allDeviceSnapshots(): DeviceSnapshot[] {
+  return [...devs.keys()].map((id) => deviceSnapshot(id)!);
+}
+
 function emit(e: PresenceEvent) {
   listeners.forEach((fn) => {
     try {
@@ -217,6 +267,7 @@ export function startDevicePresence() {
         const d = devs.get(key);
         if (d) d.busy = meta.busy;
         noteAnswering(key, meta);
+        noteTestAnswering(key, meta);
         return;
       }
       heard(key, meta, true, false);
@@ -236,6 +287,7 @@ export function startDevicePresence() {
       if (!p?.id) return;
       heard(p.id, p, false, true);
       noteAnswering(p.id, p);
+      noteTestAnswering(p.id, p);
     })
     .on("presence", { event: "sync" }, () => {
       if (synced) return;

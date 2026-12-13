@@ -11,7 +11,8 @@ import { supabase } from "./supabase";
 import { isOnline } from "./network";
 import { CLOCK_SYNC_EVERY_MS, syncPhoneClock } from "./phone-clock";
 
-async function runSync(sessionId: string) {
+/** One sync now (also used by the admin's latency test runner). */
+export async function runSync(sessionId: string) {
   if (!isOnline()) return;
   await syncPhoneClock({
     serverTime: async () => {
