@@ -12,6 +12,7 @@
 import { supabase } from "./supabase";
 import { isOnline } from "./network";
 import { speechAgreement, type Agreement, type ReviewAttempt } from "./review";
+import { LATENCY_CSV_COLUMNS, latencyCells, type ButtonCounts, type LatencySummary, type TryTiming } from "./latency-report";
 
 // ── Time (Asia/Manila) ────────────────────────────────────────────────────────
 
@@ -194,6 +195,7 @@ type RawSession = {
   reviewed_at?: string | null;
   activity_name?: string | null;
   activity_author?: string | null;
+  is_test?: boolean | null; // latency test session (migration 30): never in a teacher report
 };
 type RawWord = { id: string; session_id: string; word: string; order_index: number | null; duration_seconds: number | null };
 type RawAttempt = {
@@ -246,6 +248,7 @@ export type ReportTry = {
   recordingSaved: boolean;
   deviceCode: string; // "" = not recorded
   late: boolean | null; // null = not recorded
+  timing: TryTiming | null; // answer_timing_metrics (firmware v8.0), null = none
 };
 
 export type ReportSession = {
@@ -295,6 +298,7 @@ export type ReportAnswer = {
   deviceCode: string;
   late: boolean | null;
   tryList: ReportTry[];
+  buttons: ButtonCounts | null; // word_button_counts for this student and word (firmware v8.0)
 };
 
 export type LenStat = { scored: number; correct: number; accuracy: number | null; avgResponseMs: number | null };
@@ -349,6 +353,9 @@ export type Report = {
   groups: Record<Group, Metrics>;
   rankedOf: number; // students with scored answers (class standing)
   hasOldTranscript: boolean;
+  /** Session report only: get_latency_summary (null = none / not available). */
+  latency?: LatencySummary | null;
+  latencyError?: string;
 };
 
 // ── Metrics ───────────────────────────────────────────────────────────────────
@@ -518,6 +525,8 @@ type Raw = {
   attempts: RawAttempt[];
   tries: RawTry[];
   names: Record<string, string>;
+  timings: TryTiming[]; // answer_timing_metrics of these tries
+  buttons: ButtonCounts[]; // word_button_counts of these words
 };
 
 /** Sessions, words, assigned students, tries and re-grader names for a set of answers. */
@@ -559,6 +568,23 @@ async function loadAround(
     supabase.from("answer_attempts").select("*").in("session_word_id", chunk).order("id").range(f, t),
   );
 
+  // Answer timing + button counts (firmware v8.0, migration 30). Extra data:
+  // if it can't load, the report is made without it
+  const [timings, buttons] = await Promise.all([
+    fetchIn<TryTiming>(tries.map((t) => t.id), (chunk, f, t) =>
+      supabase.from("answer_timing_metrics").select("*").in("answer_attempt_id", chunk).order("press_id").range(f, t),
+    ).catch(() => [] as TryTiming[]),
+    fetchIn<ButtonCounts>(swIds, (chunk, f, t) =>
+      supabase
+        .from("word_button_counts")
+        .select("session_word_id, student_id, next_presses, back_presses, edge_presses, page_changes, answer_taps, answer_holds")
+        .in("session_word_id", chunk)
+        .order("session_word_id")
+        .order("student_id")
+        .range(f, t),
+    ).catch(() => [] as ButtonCounts[]),
+  ]);
+
   const names: Record<string, string> = { [teacher.id]: teacher.name };
   const regraders = [...new Set(attempts.map((a) => a.regraded_by).filter((x): x is string => !!x && x !== teacher.id))];
   if (regraders.length) {
@@ -568,7 +594,7 @@ async function loadAround(
       if (p.full_name) names[p.id] = p.full_name;
     }
   }
-  return { students, devices, sessions, words, sessionStudents, tries, names };
+  return { students, devices, sessions, words, sessionStudents, tries, names, timings, buttons };
 }
 
 function build(raw: Raw): {
@@ -602,7 +628,7 @@ function build(raw: Raw): {
   }
 
   const wordInfo = new Map<string, { position: number; holdSeconds: number | null }>();
-  const sessions: ReportSession[] = raw.sessions.map((s) => {
+  const sessions: ReportSession[] = raw.sessions.filter((s) => !s.is_test).map((s) => {
     const words = (wordsBySession.get(s.id) ?? [])
       .slice()
       .sort((a, b) => (a.order_index ?? 0) - (b.order_index ?? 0) || a.id.localeCompare(b.id))
@@ -630,6 +656,15 @@ function build(raw: Raw): {
   sessions.sort((a, b) => sessionTime(a).localeCompare(sessionTime(b)));
   const sessionById = new Map(sessions.map((s) => [s.id, s]));
 
+  // Latency test sessions never appear in a teacher report (a teacher can't
+  // read them anyway; this keeps it so if that ever changes)
+  const testSessions = new Set(raw.sessions.filter((s) => s.is_test).map((s) => s.id));
+  const timingByTry = new Map<string, TryTiming>();
+  for (const t of raw.timings) {
+    if (t.answer_attempt_id && !t.is_test && !(t.session_id && testSessions.has(t.session_id))) timingByTry.set(t.answer_attempt_id, t);
+  }
+  const buttonsByKey = new Map(raw.buttons.map((b) => [`${b.session_word_id}|${b.student_id}`, b]));
+
   const triesByKey = new Map<string, RawTry[]>();
   for (const t of raw.tries) {
     const k = `${t.session_word_id}|${t.student_id}`;
@@ -639,7 +674,7 @@ function build(raw: Raw): {
   }
 
   const answers: ReportAnswer[] = raw.attempts
-    .filter((a) => !!a.student_id)
+    .filter((a) => !!a.student_id && !(a.session_id && testSessions.has(a.session_id)))
     .map((a) => {
       const tryRows = a.session_word_id
         ? (triesByKey.get(`${a.session_word_id}|${a.student_id}`) ?? []).slice().sort((x, y) => x.attempt_no - y.attempt_no)
@@ -654,6 +689,7 @@ function build(raw: Raw): {
         recordingSaved: !!t.audio_path,
         deviceCode: t.device_id ? (deviceCode.get(t.device_id) ?? "") : "",
         late: t.late ?? null,
+        timing: timingByTry.get(t.id) ?? null,
       }));
       const withDevice = [...tryList].reverse().find((t) => t.deviceCode);
       const lateKnown = tryList.filter((t) => t.late != null);
@@ -692,6 +728,7 @@ function build(raw: Raw): {
         deviceCode: withDevice?.deviceCode ?? "",
         late: lateKnown.length ? lateKnown.some((t) => t.late) : null,
         tryList,
+        buttons: a.session_word_id ? (buttonsByKey.get(`${a.session_word_id}|${a.student_id}`) ?? null) : null,
       };
     });
 
@@ -830,6 +867,7 @@ export async function loadSessionReport(sessionId: string): Promise<Report> {
   const { data: s, error } = await supabase.from("sessions").select("*").eq("id", sessionId).maybeSingle();
   if (error) throw new ReportError(error.message);
   if (!s) throw new ReportError("This session doesn't exist any more.");
+  if ((s as RawSession).is_test) throw new ReportError("Latency test sessions have no report.");
 
   const attempts = await fetchAll<RawAttempt>((f, t) =>
     supabase.from("word_attempts").select("*").eq("session_id", sessionId).order("id").range(f, t),
@@ -840,6 +878,14 @@ export async function loadSessionReport(sessionId: string): Promise<Report> {
 
   const students = summaries(session.studentIds, answers, studentName, deviceOf, true);
   const since = session.startedAt ? new Date(session.startedAt) : null;
+  // Latency summary (firmware v8.0): never stops the report
+  let latency: LatencySummary | null = null;
+  let latencyError = "";
+  if (!(s as RawSession).is_test) {
+    const { data: sum, error: sumErr } = await supabase.rpc("get_latency_summary", { p_session: sessionId });
+    if (sumErr) latencyError = sumErr.message;
+    else latency = (sum ?? null) as LatencySummary | null;
+  }
   const end = session.finishedAt ? new Date(session.finishedAt) : until;
   return {
     kind: "session",
@@ -860,6 +906,8 @@ export async function loadSessionReport(sessionId: string): Promise<Report> {
     groups: groupMetrics(answers, true),
     rankedOf: students.filter((x) => x.rank != null).length,
     hasOldTranscript: answers.some((a) => !!a.heardOld),
+    latency,
+    latencyError,
   };
 }
 
@@ -964,6 +1012,8 @@ export const CSV_COLUMNS: { key: string; meaning: string }[] = [
   { key: "try_device", meaning: "Device code that sent this try." },
   { key: "try_late", meaning: "yes / no / not recorded." },
   { key: "try_recording_saved", meaning: "yes / no." },
+  // Phase 3c: answer timing + button counts, appended (existing columns keep their order)
+  ...LATENCY_CSV_COLUMNS.map(({ key, meaning }) => ({ key, meaning })),
 ];
 
 const OLD_TRANSCRIPT_COLUMN = {
@@ -1035,6 +1085,7 @@ export function reportCsvRows(r: Report): { header: string[]; rows: (string | nu
         try_device: t?.deviceCode ?? "",
         try_late: t ? yesNo(t.late) : "",
         try_recording_saved: t ? (t.recordingSaved ? "yes" : "no") : "",
+        ...latencyCells(t?.timing ?? null, a.buttons),
       } as Record<string, string | number | boolean | null>;
       rows.push(cols.map((c) => row[c.key] ?? ""));
     }

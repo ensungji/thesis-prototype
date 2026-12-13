@@ -38,6 +38,7 @@ import {
 import { BrailleLoader } from "../../../components/BrailleLoader";
 import { PlayRecordingButton } from "../../../components/PlayRecordingButton";
 import { Toast } from "../../../components/Toast";
+import { type ButtonCounts, breakdownText, buttonText } from "../../../lib/latency-report";
 import { ReportExportBar } from "../../../components/ReportExportBar";
 
 const RESULT_STYLE: Record<ReviewResult, { bg: string; fg: string; label: string }> = {
@@ -336,6 +337,7 @@ export default function SessionReview() {
                 saving={saving.has(a.id)}
                 expanded={expanded.has(a.id)}
                 tries={tries[a.id]}
+                buttons={a.session_word_id ? data.buttons[`${a.session_word_id}|${a.student_id}`] ?? null : null}
                 onToggle={() => toggle(a)}
                 onGrade={(c) => regrade(a, c)}
               />
@@ -356,6 +358,7 @@ export default function SessionReview() {
                 saving={saving.has(a.id)}
                 expanded={expanded.has(a.id)}
                 tries={tries[a.id]}
+                buttons={a.session_word_id ? data.buttons[`${a.session_word_id}|${a.student_id}`] ?? null : null}
                 onToggle={() => toggle(a)}
                 onGrade={(c) => regrade(a, c)}
               />
@@ -449,6 +452,7 @@ function Row({
   saving,
   expanded,
   tries,
+  buttons,
   onToggle,
   onGrade,
 }: {
@@ -459,6 +463,7 @@ function Row({
   saving: boolean;
   expanded: boolean;
   tries?: TriesState;
+  buttons: ButtonCounts | null;
   onToggle: () => void;
   onGrade: (correct: boolean) => void;
 }) {
@@ -484,7 +489,7 @@ function Row({
           style={({ pressed }) => [styles.rowMain, pressed && hasTries && { opacity: 0.7 }]}
           accessibilityRole="button"
           accessibilityState={{ expanded, disabled: !hasTries }}
-          accessibilityLabel={`${name}: ${rs.label}. ${details}${was ? `. Re-graded by ${regrader}, was ${was}` : ""}`}
+          accessibilityLabel={`${name}: ${rs.label}. ${details}${was ? `. Re-graded by ${regrader}, was ${was}` : ""}. ${buttonText(buttons)}`}
           accessibilityHint={hasTries ? (expanded ? "Hides the tries" : "Shows every try") : undefined}
         >
           <View style={{ flexDirection: "row", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
@@ -497,6 +502,10 @@ function Row({
           </View>
           <Text style={styles.meta} numberOfLines={2}>
             {details}
+          </Text>
+          {/* Buttons pressed on this word (firmware v8.0) */}
+          <Text style={styles.timing} numberOfLines={2}>
+            {buttonText(buttons)}
           </Text>
           {was && (
             <Text style={styles.regraded}>
@@ -554,6 +563,8 @@ function Row({
                     {t.confidence != null ? ` · ${Math.round(t.confidence * 100)}% sure` : ""}
                     {` · ${clock(t.created_at)}`}
                   </Text>
+                  {/* Where the time went (firmware v8.0; "Timing —" otherwise) */}
+                  <Text style={styles.timing}>{breakdownText(t.timing)}</Text>
                 </View>
                 <PlayRecordingButton
                   path={t.audio_path}
@@ -651,6 +662,7 @@ const styles = StyleSheet.create({
   badge: { paddingHorizontal: 8, paddingVertical: 2, borderRadius: 100 },
   badgeText: { fontFamily: fonts.mono, fontSize: 11 },
   meta: { fontFamily: fonts.body, fontSize: 13, color: C.muted },
+  timing: { fontFamily: fonts.mono, fontSize: 11, color: C.muted },
   regraded: { fontFamily: fonts.body, fontSize: 12, color: C.brown },
   gradeRow: { flexDirection: "row", justifyContent: "flex-end", alignItems: "center", gap: 10 },
   gradeBtn: {

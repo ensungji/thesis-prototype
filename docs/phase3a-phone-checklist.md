@@ -198,3 +198,112 @@ Each warm-up also leaves two expected warning rows: `answer_rejected` ("no word 
 - Pass or fail for B1–B9.
 - A screenshot of the B8 target cards, and the B9 query results.
 - The CSV from B8.
+
+---
+
+# Phase 3c phone checklist: latency in teacher reports
+
+Same preview APK, built from `feature/phase3c-latency-reports`. Sign in as a **teacher**. You need one finished session where both v8.0 devices answered a few words, using NEXT and BACK on some of them. If you have a v7.9 device, include one learner on it.
+
+Wait about a minute after the session ends before checking: device times arrive with the device's telemetry.
+
+## C1. Review screen
+
+1. Open the finished session → **Review** → filter **All**.
+2. Each student's row for a word shows a button line: `NEXT 4 · BACK 2 · ANSWER 2 (+1 too short)`.
+3. Tap a row that had voice tries to expand it. Under each try is a timing line:
+   `Recording 1.8 s · Upload 120 ms · Server 1.3 s · Groq 640 ms · Answer → verdict 2.9 s · Press → feedback 4.9 s`.
+4. Repeat for the v7.9 learner, if you have one.
+5. TalkBack on: the row reads out the button counts.
+
+**Pass:**
+- The button counts look like what the learner did.
+- Each v8.0 try has a timing line. The v7.9 learner's tries show `Timing —` and the row shows `Buttons —`.
+- Re-grading still works as before.
+
+## C2. Analytics tab
+
+1. Analytics → scroll to **RESPONSE SPEED (V8.0 DEVICES)**. The period's sessions are listed, newest first.
+2. Tap the session. You see:
+   - **Whole session**: Answer → verdict (median / p90), Press → feedback (median / p90), Groq (median), Word → dots (median), NEXT / BACK per word;
+   - one block per student, with the same figures except Word → dots.
+3. Tap an old session from before v8.0.
+4. Switch the period (Today / This Week …).
+
+**Pass:**
+- The figures appear, and the student blocks have no Word → dots line.
+- The old session says "No timing in this session".
+- The list follows the period.
+- The class cards, accuracy and student cards above are the **same numbers as before** this APK.
+
+## C3. CSV
+
+1. Export the session's CSV (session or review screen → CSV) and open it in Sheets or Excel.
+2. Check the columns:
+   - **The first 44 columns are the same as before**, in the same order, from `session_name` to `try_recording_saved`.
+   - The new columns come after them, starting `try_press_id`, `try_firmware_version`, `try_clock_synced`, then the times `try_press_at_utc` … `try_device_result_at_utc`, then the `try_…_ms` durations, then `word_next_presses` … `word_answer_taps`.
+3. Check one v8.0 try's values.
+
+**Pass:**
+- The `_utc` times look like `2026-12-13T05:52:20.148Z`: UTC, with milliseconds.
+- `try_answer_to_verdict_corrected_ms` matches the review screen's "Answer → verdict" for that try.
+- The v7.9 rows have empty new columns.
+- The existing columns' values match an export made with the previous APK.
+
+## C4. PDF session report
+
+1. Export the session's PDF.
+2. After "Speech grading agreement" there is a **Latency summary** table: Whole session plus one row per student, with Word → dots for the session only.
+3. Look at the data dictionary on the last pages:
+   - every new column is listed with its meaning;
+   - a "Latency metrics (firmware v8.0)" table explains T1–T11, C1–C4, clock correction, median / p90, and how each figure is calculated;
+   - the first paragraph says the existing time columns are **Asia/Manila** and the new `_utc` ones are **UTC with milliseconds**.
+4. The student and period PDFs also have the new dictionary rows, but no Latency summary section.
+
+**Pass:**
+- Everything above is present.
+- Accuracy, response time, ranks and agreement are the same as in a PDF made with the previous APK.
+- A session with no v8.0 timing says "No timing in this session".
+
+## C5. No test sessions in teacher reports
+
+1. Run a short admin latency test (Phase 3b, B4).
+2. Then, as the teacher, look at Analytics (all periods), the sessions list and a period report (PDF and CSV).
+
+**Pass:** no "Latency test · …" session and no TEST01 learner appear anywhere.
+
+## C6. SQL (compare with the screens)
+
+Replace `SESSION_ID` with the session's id.
+
+```sql
+-- Timing per try (compare with the review screen)
+select sw.word, aa.attempt_no, aa.result, t.firmware_version,
+       extract(epoch from (t.release_at - t.press_at)) * 1000         as recording_ms,
+       extract(epoch from (t.stt_finished_at - t.stt_started_at)) * 1000 as groq_ms,
+       extract(epoch from (t.device_result_at - t.press_at)) * 1000    as press_to_feedback_ms
+from answer_attempts aa
+join session_words sw on sw.id = aa.session_word_id
+left join answer_timings t on t.answer_attempt_id = aa.id
+where sw.session_id = 'SESSION_ID'
+order by sw.order_index, aa.student_id, aa.attempt_no;
+
+-- Button counts per student per word (compare with the review rows)
+select sw.word, s.full_name, b.next_presses, b.back_presses, b.answer_holds, b.answer_taps
+from word_button_counts b
+join session_words sw on sw.id = b.session_word_id
+join students s on s.id = b.student_id
+where b.session_id = 'SESSION_ID'
+order by sw.order_index, s.full_name;
+```
+
+**Pass:**
+- Recording, Groq and Press → feedback match the review screen, within rounding.
+- The counts match the button lines.
+- v7.9 tries have an empty `firmware_version` and empty times.
+
+## What to send back (3c)
+
+- Pass or fail for C1–C6.
+- Screenshots of a review try's timing line and of the Analytics session block.
+- The CSV and the PDF from C3–C4.
