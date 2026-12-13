@@ -115,6 +115,8 @@ One row per learner per session word, upserted on (session\_word\_id, student\_i
 
 Timing and counting must never delay the dots, the recording or the result sound. Anything that isn't already sent during an answer goes into a small queue that is sent later.
 
+Rollout: firmware v8.0 goes on one device first and is fully tested before the second. The v7.9 build is kept as a merged .bin so either device can be reflashed. A teammate flashes the merged .bin with a browser-based flasher; the .bin contains the device secrets, so it is shared privately and never committed.
+
 1. **Clock sync.** After Wi-Fi connects, call configTime(0, 0, "pool.ntp.org", "time.google.com") and wait up to 10 seconds. Re-sync every hour. Add nowEpochMs() based on gettimeofday(). If time never syncs, keep working and send clock\_synced = false with null timestamps.
 2. **Press timestamp.** The ANSWER interrupt already exists. Capture the press time there, then convert it to epoch milliseconds (T1) when the press is handled. Generate press\_id as a UUID v4 from esp\_random().
 3. **Press event.** The device already tells the app it is answering before it closes the Realtime connection. Add press\_id, press\_at, session\_word\_id and firmware\_version to that existing message. Do not add a new HTTPS round-trip before recording starts.
@@ -191,7 +193,7 @@ The two questions it answers:
 ### Latency Test Mode (admin only)
 
 - The admin picks a device, the number of trials (default 30), a word list, and a test type: Dots (send, wait for the dots, clear, repeat), Answer, or Full loop (word, dots, answer, verdict).
-- Answer trials use test recordings stored on the device in LittleFS (up to 3 clips of about 1–2 s each, 16 kHz mono, about 32–64 KB each). The admin chooses the words, ideally three of different lengths from the word bank, and records each once with the device's own mic through an admin command. Every trial in a run uses the same fixed clips. The device streams it through the normal grade-answer path, as if ANSWER had been held.
+- Answer trials use test recordings stored on the device in LittleFS (up to 3 clips of about 1–2 s each, 16 kHz mono, about 32–64 KB each). The admin chooses the words, ideally three of different lengths from the word bank, and uploads a WAV of each to a private latency-clips Storage bucket. The latency\_test\_answer command carries the clip id and a signed URL; the device downloads the clip once, caches it in LittleFS by clip id, and streams it. Both devices use the same clip, so one-device and two-device results compare fairly. Every trial in a run uses the same fixed clips. The device streams it through the normal grade-answer path, as if ANSWER had been held.
 - A new device command, `latency_test_answer`, carries the press\_id. T1 is the moment the device starts streaming.
 - Trials run inside a test session marked is\_test = true, with a test learner coded TEST01. Every existing analytics view, report and accuracy figure excludes test sessions.
 - Coil safety: the dots are cleared after each trial, there is a 2 s gap between trials, and a run is capped at 50 trials with a cooldown before the next run. The 60 s safety cutoff stays unchanged.
