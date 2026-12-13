@@ -85,8 +85,6 @@ export type ActivityWord = {
 
 /** Default hold time for an activity word (activity_words.duration_seconds default). */
 export const ACTIVITY_WORD_DEFAULT_SEC = 20;
-/** activity_words.word: A-Z only, 1-40 letters. */
-export const ACTIVITY_WORD_MAX_LETTERS = 40;
 
 export const STATUS_LABEL: Record<ActivityStatus, string> = {
   draft: "Draft",
@@ -106,43 +104,16 @@ export function clampActivityDuration(sec: number): number {
 }
 
 // ── Word list parser ──────────────────────────────────────────────────────────
+// In lib/word-list.ts (no imports, so it's unit-tested: tests/word-list.test.mjs).
 
-export type DroppedWord = { text: string; reason: string };
-export type ParsedWords = { words: string[]; dropped: DroppedWord[] };
-
-/**
- * Turns typed / pasted text into activity words.
- * Words are separated by commas, spaces or new lines, and uppercased.
- * Dropped (and listed, so the admin sees why):
- *   - anything with a character that isn't a letter A-Z ("don't", "café", "3")
- *   - words longer than 40 letters
- *   - repeats, within the text or of a word already in the activity
- */
-export function parseWordList(text: string, existing: string[] = []): ParsedWords {
-  const seen = new Set(existing.map((w) => w.toUpperCase()));
-  const words: string[] = [];
-  const dropped: DroppedWord[] = [];
-  for (const token of text.split(/[\s,]+/)) {
-    if (!token) continue;
-    const word = token.toUpperCase();
-    if (!/^[A-Z]+$/.test(word)) {
-      dropped.push({ text: token, reason: "not A–Z letters only" });
-    } else if (word.length > ACTIVITY_WORD_MAX_LETTERS) {
-      dropped.push({ text: token, reason: `longer than ${ACTIVITY_WORD_MAX_LETTERS} letters` });
-    } else if (seen.has(word)) {
-      dropped.push({ text: token, reason: "already in the list" });
-    } else {
-      seen.add(word);
-      words.push(word);
-    }
-  }
-  return { words, dropped };
-}
-
-/** "don't (not A–Z letters only), CAT (already in the list)" */
-export function describeDropped(dropped: DroppedWord[]): string {
-  return dropped.map((d) => `${d.text} (${d.reason})`).join(", ");
-}
+export {
+  ACTIVITY_WORD_MAX_LETTERS,
+  type DroppedWord,
+  type ParsedWords,
+  parseWordList,
+  describeDropped,
+  previewList,
+} from "./word-list";
 
 // ── Database ──────────────────────────────────────────────────────────────────
 

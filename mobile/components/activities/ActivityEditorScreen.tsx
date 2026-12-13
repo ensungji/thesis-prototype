@@ -18,10 +18,7 @@
 
 import { type ReactNode, useCallback, useEffect, useState } from "react";
 import {
-  KeyboardAvoidingView,
-  Modal,
   Switch,
-  Platform,
   Pressable,
   ScrollView,
   StyleSheet,
@@ -29,7 +26,7 @@ import {
   TextInput,
   View,
 } from "react-native";
-import { SafeAreaView, useSafeAreaInsets } from "react-native-safe-area-context";
+import { SafeAreaView } from "react-native-safe-area-context";
 import { useFocusEffect, useLocalSearchParams, useRouter } from "expo-router";
 import { Ionicons } from "@expo/vector-icons";
 import { colors as C, fonts, MIN_TOUCH } from "../../lib/theme";
@@ -55,6 +52,7 @@ import {
   myUserId,
   ownerStatusLabel,
   parseWordList,
+  previewList,
   publishActivity,
   removeWord,
   savePositions,
@@ -69,6 +67,7 @@ import { BrailleLoader } from "../../components/BrailleLoader";
 import { useMaintenance } from "../../lib/maintenance";
 import { Toast } from "../../components/Toast";
 import { ActivityDetailsSheet } from "../../components/ActivityDetailsSheet";
+import { BoundedSheet } from "../../components/BoundedSheet";
 
 const TIME_PRESETS = [5, 10, 15, 20, 30, 45, 60];
 
@@ -92,7 +91,6 @@ function shortDate(iso: string | null): string {
 
 export function ActivityEditorScreen({ area }: { area: ActivitiesArea }) {
   const router = useRouter();
-  const insets = useSafeAreaInsets();
   const { id, copied } = useLocalSearchParams<{ id: string; copied?: string }>();
 
   const [me, setMe] = useState<string | null>(null);
@@ -538,7 +536,7 @@ export function ActivityEditorScreen({ area }: { area: ActivitiesArea }) {
               <View style={[styles.notice, notice.dropped.length > 0 && styles.noticeWarn]} accessibilityLiveRegion="polite">
                 {notice.added.length > 0 && (
                   <Text style={styles.noticeText}>
-                    Added {notice.added.length}: {notice.added.join(", ")}
+                    Added {notice.added.length}: {previewList(notice.added)}
                   </Text>
                 )}
                 {notice.dropped.length > 0 && (
@@ -641,7 +639,18 @@ export function ActivityEditorScreen({ area }: { area: ActivitiesArea }) {
       />
 
       {/* ── Paste a list ──────────────────────────────────────────────────── */}
-      <Sheet visible={pasteOpen} onClose={() => !busy && setPasteOpen(false)} bottom={insets.bottom}>
+      <BoundedSheet
+        visible={pasteOpen}
+        onClose={() => !busy && setPasteOpen(false)}
+        footer={
+          <SheetActions
+            cancel={() => setPasteOpen(false)}
+            confirm={addPasted}
+            confirmLabel={busy ? "Adding…" : `Add ${pastePreview.words.length || ""}`.trim()}
+            disabled={busy || pastePreview.words.length === 0}
+          />
+        }
+      >
         <Text style={styles.sheetTitle}>Paste a list</Text>
         <Text style={styles.sheetSub}>Separate words with commas, spaces or new lines.</Text>
         <TextInput
@@ -659,23 +668,29 @@ export function ActivityEditorScreen({ area }: { area: ActivitiesArea }) {
           <View style={[styles.notice, pastePreview.dropped.length > 0 && styles.noticeWarn]}>
             <Text style={styles.noticeText}>
               Will add {pastePreview.words.length}
-              {pastePreview.words.length ? `: ${pastePreview.words.join(", ")}` : ""}
+              {pastePreview.words.length ? `: ${previewList(pastePreview.words)}` : ""}
             </Text>
             {pastePreview.dropped.length > 0 && (
               <Text style={styles.noticeText}>Not added: {describeDropped(pastePreview.dropped)}</Text>
             )}
           </View>
         )}
-        <SheetActions
-          cancel={() => setPasteOpen(false)}
-          confirm={addPasted}
-          confirmLabel={busy ? "Adding…" : `Add ${pastePreview.words.length || ""}`.trim()}
-          disabled={busy || pastePreview.words.length === 0}
-        />
-      </Sheet>
+      </BoundedSheet>
 
       {/* ── From Word Bank ────────────────────────────────────────────────── */}
-      <Sheet visible={bankOpen} onClose={() => !busy && setBankOpen(false)} bottom={insets.bottom} tall>
+      <BoundedSheet
+        visible={bankOpen}
+        onClose={() => !busy && setBankOpen(false)}
+        scrollBody={false}
+        footer={
+          <SheetActions
+            cancel={() => setBankOpen(false)}
+            confirm={addFromBank}
+            confirmLabel={busy ? "Adding…" : `Add ${bankPicked.size || ""}`.trim()}
+            disabled={busy || bankPicked.size === 0}
+          />
+        }
+      >
         <Text style={styles.sheetTitle}>From Word Bank</Text>
         <TextInput
           value={bankSearch}
@@ -688,7 +703,7 @@ export function ActivityEditorScreen({ area }: { area: ActivitiesArea }) {
         />
         <WordBankScopeChips scope={bankScope} onChange={setBankScope} words={wordBank.words} />
         {!!wordBank.error && <Text style={styles.errorText}>{wordBank.error}</Text>}
-        <ScrollView style={{ flexGrow: 0, maxHeight: 360 }} keyboardShouldPersistTaps="handled">
+        <ScrollView style={{ flexGrow: 0, flexShrink: 1, maxHeight: 360 }} keyboardShouldPersistTaps="handled">
           {wordBank.loading && wordBank.words.length === 0 ? (
             <View style={{ padding: 24, alignItems: "center" }}>
               <BrailleLoader size={12} />
@@ -728,16 +743,16 @@ export function ActivityEditorScreen({ area }: { area: ActivitiesArea }) {
             })
           )}
         </ScrollView>
-        <SheetActions
-          cancel={() => setBankOpen(false)}
-          confirm={addFromBank}
-          confirmLabel={busy ? "Adding…" : `Add ${bankPicked.size || ""}`.trim()}
-          disabled={busy || bankPicked.size === 0}
-        />
-      </Sheet>
+      </BoundedSheet>
 
       {/* ── Word time ─────────────────────────────────────────────────────── */}
-      <Sheet visible={!!timeWord} onClose={() => setTimeWord(null)} bottom={insets.bottom}>
+      <BoundedSheet
+        visible={!!timeWord}
+        onClose={() => setTimeWord(null)}
+        footer={
+          <SheetActions cancel={() => setTimeWord(null)} confirm={saveTime} confirmLabel="Save" disabled={false} />
+        }
+      >
         <Text style={styles.sheetTitle}>Time for {timeWord?.word}</Text>
         <Text style={styles.sheetSub}>
           How long the word stays on the device: {MIN_WORD_DURATION_SEC}–{MAX_WORD_DURATION_SEC} seconds.
@@ -775,11 +790,21 @@ export function ActivityEditorScreen({ area }: { area: ActivitiesArea }) {
             </Pressable>
           ))}
         </View>
-        <SheetActions cancel={() => setTimeWord(null)} confirm={saveTime} confirmLabel="Save" disabled={false} />
-      </Sheet>
+      </BoundedSheet>
 
       {/* ── Publish confirm ───────────────────────────────────────────────── */}
-      <Sheet visible={publishOpen} onClose={() => !busy && setPublishOpen(false)} bottom={insets.bottom}>
+      <BoundedSheet
+        visible={publishOpen}
+        onClose={() => !busy && setPublishOpen(false)}
+        footer={
+          <SheetActions
+            cancel={() => setPublishOpen(false)}
+            confirm={publish}
+            confirmLabel={busy ? "Publishing…" : "Publish"}
+            disabled={busy}
+          />
+        }
+      >
         <View style={[styles.confirmIcon, { backgroundColor: C.greenBg }]}>
           <Ionicons name="cloud-upload-outline" size={30} color={C.green} />
         </View>
@@ -803,16 +828,21 @@ export function ActivityEditorScreen({ area }: { area: ActivitiesArea }) {
             accessibilityLabel="Share with all teachers"
           />
         </View>
-        <SheetActions
-          cancel={() => setPublishOpen(false)}
-          confirm={publish}
-          confirmLabel={busy ? "Publishing…" : "Publish"}
-          disabled={busy}
-        />
-      </Sheet>
+      </BoundedSheet>
 
       {/* ── Hide / Unhide confirm (admin) ─────────────────────────────────── */}
-      <Sheet visible={hideOpen} onClose={() => !busy && setHideOpen(false)} bottom={insets.bottom}>
+      <BoundedSheet
+        visible={hideOpen}
+        onClose={() => !busy && setHideOpen(false)}
+        footer={
+          <SheetActions
+            cancel={() => setHideOpen(false)}
+            confirm={toggleHidden}
+            confirmLabel={busy ? "Saving…" : activity.status === "hidden" ? "Unhide" : "Hide"}
+            disabled={busy}
+          />
+        }
+      >
         <View style={[styles.confirmIcon, { backgroundColor: C.brownBg }]}>
           <Ionicons name={activity.status === "hidden" ? "eye-outline" : "eye-off-outline"} size={30} color={C.brown} />
         </View>
@@ -826,16 +856,22 @@ export function ActivityEditorScreen({ area }: { area: ActivitiesArea }) {
               : "It goes back to how it was: its teacher can run it again."
             : `${activity.shared ? "Teachers won't see it or be able to run it. " : "Its teacher won't be able to run it. "}Its teacher still sees it, marked Hidden by admin, but can't share, duplicate or unhide it. Sessions already run keep their words.`}
         </Text>
-        <SheetActions
-          cancel={() => setHideOpen(false)}
-          confirm={toggleHidden}
-          confirmLabel={busy ? "Saving…" : activity.status === "hidden" ? "Unhide" : "Hide"}
-          disabled={busy}
-        />
-      </Sheet>
+      </BoundedSheet>
 
       {/* ── Delete confirm ────────────────────────────────────────────────── */}
-      <Sheet visible={deleteOpen} onClose={() => !busy && setDeleteOpen(false)} bottom={insets.bottom}>
+      <BoundedSheet
+        visible={deleteOpen}
+        onClose={() => !busy && setDeleteOpen(false)}
+        footer={
+          <SheetActions
+            cancel={() => setDeleteOpen(false)}
+            confirm={confirmDelete}
+            confirmLabel={busy ? "Deleting…" : "Delete"}
+            disabled={busy}
+            danger
+          />
+        }
+      >
         <View style={[styles.confirmIcon, { backgroundColor: C.redBg }]}>
           <Ionicons name="trash-outline" size={30} color={C.red} />
         </View>
@@ -843,14 +879,7 @@ export function ActivityEditorScreen({ area }: { area: ActivitiesArea }) {
         <Text style={styles.confirmBody}>
           {`This draft and its ${words.length} word${words.length === 1 ? "" : "s"} will be deleted. This can't be undone.`}
         </Text>
-        <SheetActions
-          cancel={() => setDeleteOpen(false)}
-          confirm={confirmDelete}
-          confirmLabel={busy ? "Deleting…" : "Delete"}
-          disabled={busy}
-          danger
-        />
-      </Sheet>
+      </BoundedSheet>
 
       <Toast
         message={toast?.message ?? ""}
@@ -968,32 +997,6 @@ function BigButton({
       <Ionicons name={icon} size={18} color={color} />
       <Text style={[styles.bigBtnText, { color }]}>{label}</Text>
     </Pressable>
-  );
-}
-
-function Sheet({
-  visible,
-  onClose,
-  bottom,
-  tall,
-  children,
-}: {
-  visible: boolean;
-  onClose: () => void;
-  bottom: number;
-  tall?: boolean;
-  children: ReactNode;
-}) {
-  return (
-    <Modal visible={visible} animationType="slide" transparent onRequestClose={onClose}>
-      <KeyboardAvoidingView style={styles.overlay} behavior={Platform.OS === "ios" ? "padding" : undefined}>
-        <Pressable style={styles.backdrop} onPress={onClose} />
-        <View style={[styles.sheet, tall && { maxHeight: "90%" }, { paddingBottom: Math.max(bottom, 16) + 16 }]}>
-          <View style={styles.handle} />
-          {children}
-        </View>
-      </KeyboardAvoidingView>
-    </Modal>
   );
 }
 
@@ -1168,19 +1171,10 @@ const styles = StyleSheet.create({
   errorText: { fontFamily: fonts.body, fontSize: 13, color: C.red },
 
   // Sheets
-  overlay: { flex: 1, justifyContent: "flex-end" },
-  backdrop: { ...StyleSheet.absoluteFillObject, backgroundColor: "rgba(0,0,0,0.45)" },
-  sheet: {
-    backgroundColor: C.white,
-    borderTopLeftRadius: 24,
-    borderTopRightRadius: 24,
-    padding: 24,
-    gap: 12,
-  },
-  handle: { width: 40, height: 4, borderRadius: 2, backgroundColor: C.border, alignSelf: "center" },
   sheetTitle: { fontFamily: fonts.heading, fontSize: 20, color: C.navy },
   sheetSub: { fontFamily: fonts.body, fontSize: 13, color: C.muted, marginTop: -6 },
-  pasteInput: { minHeight: 120, textAlignVertical: "top" },
+  // About 6 lines, then it scrolls inside itself (a 100-word paste stays small)
+  pasteInput: { minHeight: 120, maxHeight: 168, textAlignVertical: "top" },
   bankRow: {
     minHeight: MIN_TOUCH,
     flexDirection: "row",

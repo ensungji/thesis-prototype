@@ -2555,12 +2555,20 @@ export default function SessionDetail() {
   // PENDING VIEW — setup, assign students, build word list
   // ══════════════════════════════════════════════════════════════════════════
 
+  // A long activity (100+ words) is a virtualized list: the words are the
+  // FlatList's rows, everything above them is its header, and Launch Session
+  // is pinned below the list so it's always on screen.
+  const pendingActivityWords = isActivitySession(session.type) ? sessionWords : [];
+
   if (session.status === "pending")
     return (
       <SafeAreaView style={styles.safe} edges={["top"]}>
         {Header}
-        <ScrollView
-          contentContainerStyle={styles.scroll}
+        <FlatList
+          data={pendingActivityWords}
+          keyExtractor={(sw) => sw.id}
+          initialNumToRender={20}
+          contentContainerStyle={styles.pendingList}
           showsVerticalScrollIndicator={false}
           refreshControl={
             <RefreshControl
@@ -2572,7 +2580,21 @@ export default function SessionDetail() {
               tintColor={C.navy}
             />
           }
-        >
+          renderItem={({ item, index }) => (
+            <View
+              style={[
+                styles.sequenceWordRow,
+                styles.pendingWordRow,
+                index === 0 && styles.pendingWordRowFirst,
+                index === pendingActivityWords.length - 1 && styles.pendingWordRowLast,
+              ]}
+            >
+              <Text style={styles.wordIndex}>{String(index + 1).padStart(2, "0")}</Text>
+              <Text style={styles.sequenceWordText}>{item.word}</Text>
+            </View>
+          )}
+          ListHeaderComponent={
+          <View style={[styles.pendingHeader, pendingActivityWords.length > 0 && { paddingBottom: 16 }]}>
           {/* Session info */}
           <View style={styles.infoCard}>
             <Text style={styles.sessionName}>{session.name}</Text>
@@ -2851,20 +2873,15 @@ export default function SessionDetail() {
               <Text style={styles.sectionHint}>
                 {`${sessionWords.length} word${sessionWords.length === 1 ? "" : "s"}, in this order. You move from word to word with Next and Previous; there's no timer.`}
               </Text>
-              {sessionWords.length > 0 && (
-                <View style={styles.wordListContainer}>
-                  {sessionWords.map((sw, i) => (
-                    <View key={sw.id} style={styles.sequenceWordRow}>
-                      <Text style={styles.wordIndex}>{String(i + 1).padStart(2, "0")}</Text>
-                      <Text style={styles.sequenceWordText}>{sw.word}</Text>
-                    </View>
-                  ))}
-                </View>
-              )}
+              {/* The words themselves are the list's rows (below this header) */}
             </>
           )}
+          </View>
+          }
+        />
 
-          {/* Launch button */}
+        {/* Launch button: pinned below the list, always visible */}
+        <View style={styles.pendingFooter}>
           <Pressable
             onPress={launchSession}
             disabled={saving || launchBlocked}
@@ -2899,7 +2916,7 @@ export default function SessionDetail() {
               </Text>
             )
           )}
-        </ScrollView>
+        </View>
 
         {/* ── Delete session modal ───────────────────────────────────────────── */}
         {DeleteSessionModal}
@@ -4603,6 +4620,38 @@ const styles = StyleSheet.create({
     paddingVertical: 16,
   },
   launchBtnDisabled: { backgroundColor: C.border },
+
+  // Pending view: header + virtualized activity words, Launch pinned below
+  pendingList: { padding: 16, paddingBottom: 24 },
+  pendingHeader: { gap: 16 },
+  // Each row draws its part of the bordered box (wordListContainer)
+  pendingWordRow: {
+    borderLeftWidth: 1.5,
+    borderRightWidth: 1.5,
+    borderLeftColor: C.border,
+    borderRightColor: C.border,
+  },
+  pendingWordRowFirst: {
+    borderTopWidth: 1.5,
+    borderTopColor: C.border,
+    borderTopLeftRadius: 14,
+    borderTopRightRadius: 14,
+  },
+  pendingWordRowLast: {
+    borderBottomWidth: 1.5,
+    borderBottomColor: C.border,
+    borderBottomLeftRadius: 14,
+    borderBottomRightRadius: 14,
+  },
+  pendingFooter: {
+    gap: 12,
+    paddingHorizontal: 16,
+    paddingTop: 12,
+    paddingBottom: 12,
+    borderTopWidth: 1,
+    borderTopColor: C.border,
+    backgroundColor: C.bg,
+  },
   launchHint: {
     fontFamily: fonts.body,
     fontSize: 12,
