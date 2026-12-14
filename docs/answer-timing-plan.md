@@ -268,3 +268,48 @@ The feature is built in three Claude Code runs, each tested before the next star
 
 - The current thesis results were collected without this feature. Its measurements apply only to testing done after it is installed, which is the instrumented testing recommended in Section 4.3.4.
 - Decided: the timer shows only on the card of the learner who is answering.
+
+## Reconnect gap after an answer
+
+Measured on 14 December 2026 (session "3 letter word test", DOTS-0001 and DOTS-0002, firmware v8.0, Phase 3 app). Recorded as a finding of the instrumented testing, not fixed: we stay on firmware v8.0.
+
+### What happens after the result sound
+
+The ESP32 can hold only one secure (TLS) connection at a time. To upload an answer it tells the app it is busy ("answer"), closes its Realtime connection, sends the recording to grade-answer, plays the result and only then reconnects. While it is away it cannot receive commands: a word the teacher sends in that time is saved in device\_commands but never reaches the device (C3 and C4 stay empty), and the app's safety net sends it again when the device rejoins.
+
+Times are counted from the start of the result sound (T11). Device times are corrected with the device's measured clock offset (13 ms and −19.5 ms).
+
+| Step | Time after the result sound | Source |
+| --- | --- | --- |
+| Result sound plays; the firmware waits for it to finish | 0 to 0.5 s | Length of the "correct" sound |
+| Telemetry batch sent on the answer's open connection | written at +0.87 to +1.07 s | answer\_timings.updated\_at, all 10 answers |
+| Answer connection closed; Realtime reconnects (TLS, WebSocket upgrade, channel joins, presence) | about +1.1 s until back | Firmware code path |
+| The app sees the device again and re-sends the missed word | +2.8 to +4.9 s | system\_logs "device\_rejoined" |
+
+DOTS-0002 came back about 2.8 s after its result sound each time; DOTS-0001 took 3.5 to 4.9 s. The teacher sent each next word about 1 to 2 s after the result sound, so 8 of 10 first sends were missed and re-sent. Teacher tap to dots took 2.0 to 4.7 s instead of the usual 0.5 to 1.0 s for a connected device.
+
+### The gap is older than v8.0
+
+The same gap appears with firmware v7.x. Time from "answer graded" to "device came back" (system\_logs, device\_rejoined within 15 s of answer\_graded for the same device):
+
+| Date | Firmware | Rejoins | Median | Range |
+| --- | --- | --- | --- | --- |
+| 23 Nov 2026 | v7.x | 5 | 3.5 s | 2.6 to 13.9 s |
+| 24 Nov 2026 | v7.x | 7 | 5.1 s | 2.8 to 14.7 s |
+| 14 Dec 2026 | v8.0 | 8 | 3.8 s | 2.8 to 4.9 s |
+
+The v8.0 telemetry step after the answer adds only about 0.5 s. Most of the gap (1.7 to 3.8 s) is the Realtime reconnect itself, which every firmware version since the answer upload was added has needed.
+
+### Options considered and not built
+
+- **A. Piggyback.** Queued telemetry rides as an x-telemetry header (at most 4 KB) on the next answer upload, and grade-answer processes it after its response. The Supabase gateway accepted a 16,000-byte header in a test and rejected 24,000 bytes, so the header size was not the problem. It saves about 0.5 s: the device would be back at about T11 + 2.3 to 4.3 s.
+- **B. Defer.** No telemetry after an answer; it waits for the idle windows. This saves the same 0.5 s, but items wait until Finish or until 10 are queued. The in-session idle window still takes the device offline, and a full 32-item queue drops command timings.
+- **C. Reconnect while the result sound plays.** Play the sound from a background task so the reconnect starts at once. Together with A it saves about 1 s (back at about T11 + 1.7 to 3.8 s) and risks audible stutter.
+
+None of them closes the gap: a word sent 1 s after the result sound would still be missed and re-sent. Closing it would need a second Realtime connection kept open during the upload, which the ESP32 does not have the memory for. Because A, B and C save only 0.5 to 1 s and change tested firmware, they were not built. grade-answer v9 and device-telemetry v1 stay as deployed.
+
+### What this means for the evaluation
+
+- Teacher tap to dots (command\_latency\_metrics) is accurate as measured. A word sent while the device is reconnecting shows a missed first send (empty C3/C4) and a re-send; the delay the learner feels runs from the first send to the re-send's dots.
+- Report the reconnect gap as its own finding. Do not count those words as ordinary delivery times: their delay comes from the one-connection design, not from Realtime delivery.
+- For a connected device, the usual teacher tap to dots of 0.5 to 1.0 s still holds.
