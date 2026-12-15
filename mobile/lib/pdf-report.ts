@@ -14,6 +14,7 @@
 import { requireOptionalNativeModule } from "expo";
 import { shareCsv, toCsv } from "./csv-share";
 import { agreementSentence } from "./review";
+import { LATENCY_DEFINITIONS, avg, fmtMs, hasLatency, summaryRows } from "./latency-report";
 import {
   type Group,
   type Metrics,
@@ -168,6 +169,40 @@ function studentsTable(list: StudentSummary[], rankLabel: string) {
       );
     }),
     "wide",
+  );
+}
+
+// Session report: answer timing and button counts (get_latency_summary).
+// Firmware v8.0 only; "—" where there is nothing.
+function latencySection(r: Report) {
+  const head = `<h2>Latency summary</h2>`;
+  if (r.latencyError) return `${head}<p class="meta">Not available: ${esc(r.latencyError)}</p>`;
+  if (!hasLatency(r.latency)) {
+    return `${head}<p class="meta">No timing in this session (devices before firmware v8.0, or their timing hasn't arrived yet).</p>`;
+  }
+  const { session, students } = summaryRows(r.latency);
+  const mp = (m: number | null, p: number | null) => `${fmtMs(m)} / ${fmtMs(p)}`;
+  const nameOf = new Map(r.students.map((st) => [st.id, st.name]));
+  return (
+    head +
+    `<p class="meta">Median / 90th percentile over the timed answers. Answer → verdict is T10 − T4 (clock-corrected); ` +
+    `press → feedback is T11 − T1 on the device. See the data dictionary.</p>` +
+    table(
+      ["", "Timed answers", "Answer → verdict", "Press → feedback", "Groq (median)", "Word → dots (median)", "Avg NEXT / word", "Avg BACK / word"],
+      [
+        `<tr>${td("Whole session")}${td(session.answers)}${td(mp(session.verdictMedian, session.verdictP90))}` +
+          `${td(mp(session.feedbackMedian, session.feedbackP90))}${td(fmtMs(session.groqMedian))}${td(fmtMs(session.wordToDotsMedian))}` +
+          `${td(avg(session.avgNext))}${td(avg(session.avgBack))}</tr>`,
+        ...students
+          .map((st) => ({ st, name: nameOf.get(st.studentId) ?? "(student removed)" }))
+          .sort((a, b) => a.name.localeCompare(b.name, undefined, { numeric: true }))
+          .map(({ st, name }) =>
+            `<tr>${td(name)}${td(st.answers)}${td(mp(st.verdictMedian, st.verdictP90))}${td(mp(st.feedbackMedian, st.feedbackP90))}` +
+            `${td(fmtMs(st.groqMedian))}${td("—")}${td(avg(st.avgNext))}${td(avg(st.avgBack))}</tr>`),
+      ],
+      "narrow",
+    ) +
+    `<p class="meta">Word → dots is for the whole session only: words are sent to devices, not to one student.</p>`
   );
 }
 
@@ -340,6 +375,7 @@ function sessionPages(r: Report) {
     `<h2>Speech grading agreement</h2><p>${esc(agreementSentence(r.overall.agreement))}.` +
     `${r.overall.agreement.stillReview ? ` ${r.overall.agreement.stillReview} answer(s) still marked Review are not counted.` : ""}` +
     `${reviewed ? "" : " <b>Provisional:</b> this session isn't marked Done reviewing yet."}</p>` +
+    latencySection(r) +
     r.students
       .map((st) => {
         const list = answersByStudent(st.id);
@@ -418,7 +454,9 @@ function periodPages(r: Report) {
 function dictionary(r: Report) {
   return (
     `<div class="break"><h2>Data dictionary</h2>` +
-    `<p class="meta">Times are Asia/Manila (UTC+8). Students appear only by their stored name or code. Recordings are never ` +
+    `<p class="meta">The existing time columns are Asia/Manila time (UTC+8), to the second. The new timing columns ending in ` +
+    `<b>_utc</b> are UTC (ISO 8601) with milliseconds; they and the other timing columns (try_… after try_recording_saved, and ` +
+    `word_… button counts) are filled only for firmware v8.0 devices and are empty otherwise. Students appear only by their stored name or code. Recordings are never ` +
     `included: “recording saved” only says whether one is stored. The CSV export has the same rows as the answer tables, one row ` +
     `per try (the answer and session columns repeat on each try; an answer with no voice try has one row with empty try columns).</p>` +
     `<h3>Columns (answer tables and CSV)</h3>` +
@@ -432,6 +470,13 @@ function dictionary(r: Report) {
       `<tr>${td("Class standing / rank")}${td("Students of this teacher ranked by accuracy in the period (high first); ties broken by number of scored answers (more first); equal on both = same rank. Students with no scored answers aren't ranked.")}</tr>`,
       `<tr>${td("Answer vs try")}${td("An answer is the final result per student per word (word_attempts). A try is each voice answer the device sent for that word (answer_attempts); retries replace a wrong / review / no-answer result until it is correct by voice.")}</tr>`,
     ], "dict") +
+    `<h3>Latency metrics (firmware v8.0)</h3>` +
+    `<p class="meta">T1–T11 are the moments of one answer: T1 ANSWER pressed, T2 the server logged it, T3 the app showed the press, ` +
+    `T4 ANSWER released, T5 upload done, T6 grading started, T7–T8 Groq speech-to-text, T9 result saved, T10 the app showed the ` +
+    `result, T11 the device played the result sound. C1–C4 are a word: C1 sent by the app, C2 saved on the server, C3 received ` +
+    `by the device, C4 dots up. Device, server and phone clocks differ, so a time that crosses clocks is also given ` +
+    `clock-corrected (each clock set to the server's with its nearest clock sync; the error margin is half that sync's round trip).</p>` +
+    table(["Metric", "How it is calculated"], LATENCY_DEFINITIONS.map(([k, v]) => `<tr>${td(k)}${td(v)}</tr>`), "dict") +
     `</div>`
   );
 }

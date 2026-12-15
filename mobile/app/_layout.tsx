@@ -71,6 +71,7 @@ export default function RootLayout() {
       device_id,
       session_id: null,
       command_type: "display_chunk",
+      app_sent_at: new Date().toISOString(), // C1 (phone time)
       payload: { word: "", chunk: "", chunk_index: 0, total_chunks: 1 },
     }));
     await supabase.from("device_commands").insert(commands);

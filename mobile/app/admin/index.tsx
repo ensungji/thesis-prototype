@@ -1,6 +1,7 @@
 // mobile/app/admin/index.tsx
 // Admin dashboard: teacher accounts (create, edit, deactivate), speech grading
-// agreement, maintenance mode switch, and links to Activities (read-only overview + hide / unhide) and Logs.
+// agreement, maintenance mode switch, and links to Activities (read-only overview + hide / unhide), Logs
+// and Latency (stats, clips, test runner; ends a test run the app left open).
 
 import { useState, useCallback } from "react";
 import {
@@ -23,6 +24,7 @@ import { BrailleLoader } from "../../components/BrailleLoader";
 import { Toast } from "../../components/Toast";
 import { type AdminAgreement, agreementSentence, loadAdminAgreement } from "../../lib/review";
 import { MaintenanceCard } from "../../components/MaintenanceCard";
+import { endOrphanRuns } from "../../lib/latency-admin";
 
 // ── Types ─────────────────────────────────────────────────────────────────────
 
@@ -228,6 +230,11 @@ export default function AdminDashboard() {
     useCallback(() => {
       loadTeachers();
       loadAgreement();
+      // A latency test the app never ended (closed mid-run): end it now, so
+      // the device goes back to its learner
+      endOrphanRuns().then((n) => {
+        if (n > 0) setToast({ message: "Latency test ended", detail: `${n} test session(s) left open were ended`, variant: "warning" });
+      });
 
       if (params.created) {
         setToast({ message: "Account created", detail: params.created, variant: "success" });
@@ -393,6 +400,15 @@ export default function AdminDashboard() {
           >
             <Ionicons name="document-text-outline" size={18} color={C.navy} />
             <Text style={[styles.headerBtnText, { color: C.navy }]}>Logs</Text>
+          </Pressable>
+          <Pressable
+            onPress={() => router.push("/admin/latency" as any)}
+            style={({ pressed }) => [styles.headerBtn, styles.headerBtnNav, !wideHeader && styles.headerBtnGrow, pressed && { opacity: 0.7 }]}
+            accessibilityRole="button"
+            accessibilityLabel="Latency tests"
+          >
+            <Ionicons name="speedometer-outline" size={18} color={C.navy} />
+            <Text style={[styles.headerBtnText, { color: C.navy }]}>Latency</Text>
           </Pressable>
           {wideHeader && SignOutButton}
         </View>

@@ -1,5 +1,7 @@
 // mobile/app/(teacher)/analytics.tsx
 // Class performance overview — real data from Supabase word_attempts.
+// Below it: response speed per session and student (firmware v8.0,
+// get_latency_summary; components/SpeedBySession.tsx).
 
 import React, { useState, useEffect, useCallback } from "react";
 import {
@@ -14,6 +16,7 @@ import { BrailleCell } from "../../components/BrailleCell";
 import { BrailleLoader } from "../../components/BrailleLoader";
 import { ReportExportBar } from "../../components/ReportExportBar";
 import { Toast } from "../../components/Toast";
+import { SpeedBySession } from "../../components/SpeedBySession";
 import { type ReportPeriod, PERIOD_LABEL, periodSince, fmtDateTime } from "../../lib/report-data";
 
 // ── Types ─────────────────────────────────────────────────────────────────────
@@ -337,6 +340,9 @@ export default function AnalyticsScreen() {
                 />
               ))}
             </View>
+
+            {/* Answer timing per session and student (firmware v8.0, get_latency_summary) */}
+            <SpeedBySession period={period} />
           </>
         )}
       </ScrollView>

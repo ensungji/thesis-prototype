@@ -4,7 +4,7 @@
 import { useState, useEffect, useCallback, useRef } from "react";
 import {
   View, Text, Pressable, ScrollView, Modal,
-  StyleSheet, ActivityIndicator, RefreshControl, BackHandler,
+  StyleSheet, ActivityIndicator, RefreshControl, BackHandler, Switch,
 } from "react-native";
 import { SafeAreaView } from "react-native-safe-area-context";
 import { useRouter, useFocusEffect } from "expo-router";
@@ -12,6 +12,7 @@ import { supabase } from "../../lib/supabase";
 import { colors as C, fonts } from "../../lib/theme";
 import { BrailleCell } from "../../components/BrailleCell";
 import { getSessionTypeLabel } from "../../lib/session-timer";
+import { useShowAnswerTimer } from "../../lib/answer-timer-setting";
 
 // ── Types ─────────────────────────────────────────────────────────────────────
 
@@ -92,6 +93,7 @@ export default function Dashboard() {
   const [loading, setLoading]             = useState(true);
   const [refreshing, setRefreshing]       = useState(false);
   const [profileSheet, setProfileSheet]   = useState(false);
+  const [showAnswerTimer, setShowAnswerTimer] = useShowAnswerTimer();
 
   const loadDashboard = useCallback(async () => {
     const { data: { user } } = await supabase.auth.getUser();
@@ -333,6 +335,23 @@ export default function Dashboard() {
               </View>
             )}
 
+            {/* Settings: the live answer timer on the learner cards (firmware v8.0) */}
+            <View style={styles.settingRow}>
+              <View style={{ flex: 1, gap: 2 }}>
+                <Text style={styles.settingLabel}>Show answer timer</Text>
+                <Text style={styles.settingHint}>
+                  {"On a learner's card while they answer, then their result and time."}
+                </Text>
+              </View>
+              <Switch
+                value={showAnswerTimer}
+                onValueChange={setShowAnswerTimer}
+                trackColor={{ true: C.green, false: C.border }}
+                thumbColor={C.white}
+                accessibilityLabel="Show answer timer"
+              />
+            </View>
+
             <Pressable
               onPress={signOut}
               style={({ pressed }) => [styles.signOutBtn, pressed && { opacity: 0.8 }]}
@@ -455,4 +474,10 @@ const styles = StyleSheet.create({
     backgroundColor: C.redBg, borderWidth: 1.5, borderColor: C.red,
   },
   signOutText: { fontFamily: fonts.heading, fontSize: 15, color: C.red },
+  settingRow: {
+    marginTop: 12, width: "100%", flexDirection: "row", alignItems: "center", gap: 12,
+    borderRadius: 14, borderWidth: 1.5, borderColor: C.border, padding: 12,
+  },
+  settingLabel: { fontFamily: fonts.heading, fontSize: 15, color: C.navy },
+  settingHint:  { fontFamily: fonts.body, fontSize: 12, color: C.muted },
 });

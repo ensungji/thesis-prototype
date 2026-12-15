@@ -1468,6 +1468,37 @@ await check("26: changing only the message logs nothing; the SQL editor can swit
     await as(null, null, `update sessions set is_test = true where id = '${testSession}'`);
   });
 
+  await check("33: raw trials + runs: admin only; anon can't execute", async () => {
+    for (const q of [`select * from public.get_latency_answer_trials('{}')`, `select * from public.get_latency_command_trials('{}')`,
+      `select * from public.get_latency_runs()`]) {
+      await expectError(as(A, "authenticated", q), /Only an admin/);
+      await expectError(as(null, "anon", q), /permission denied/);
+    }
+  });
+
+  await check("33: answer trials: one row per timing, device code + learner code, no student_id, trial_no per session", async () => {
+    const rows = (await as(D, "authenticated", `select * from public.get_latency_answer_trials('{"session_id":"${S30A}"}') t`)).rows.map((r) => r.t);
+    eq(rows.length, 2, "two timings in S30A");
+    eq(rows.map((r) => r.trial_no), [1, 2], "trial_no");
+    eq(rows[0].press_id, PA, "oldest first");
+    eq([rows[0].press_to_feedback_ms, "student_id" in rows[0], !!rows[0].student_code, !!rows[0].device_code], [3300, false, true, true], "fields");
+    eq((await as(D, "authenticated", `select count(*)::int as n from public.get_latency_answer_trials('{"session_id":"${S30A}","limit":1}')`)).rows, [{ n: 1 }], "limit");
+    eq((await as(D, "authenticated", `select count(*)::int as n from public.get_latency_answer_trials('{"is_test":true,"session_id":"${S30A}"}')`)).rows, [{ n: 0 }], "is_test filter");
+  });
+
+  await check("33: command trials: words only (no clears, no latency_test_answer); C4−C1 kept", async () => {
+    await as(null, null, `insert into device_commands (device_id, session_id, command_type, payload, app_sent_at, device_received_at)
+      values ('${DEV1}', '${S30A}', 'display_chunk', '{"chunk":""}', now(), now()),
+             ('${DEV1}', '${S30A}', 'latency_test_answer', '{"press_id":"x"}', now(), now())`);
+    const rows = (await as(D, "authenticated", `select * from public.get_latency_command_trials('{"session_id":"${S30A}"}') t`)).rows.map((r) => r.t);
+    eq(rows.map((r) => [r.command_id, Number(r.word_to_dots_ms), r.trial_no, !!r.device_code]), [[CMD, 412, 1, true]], "only the word");
+  });
+
+  await check("33: get_latency_runs lists the test runs with device code, type and counts", async () => {
+    const r = (await as(D, "authenticated", `select * from public.get_latency_runs(50) where session_id = '${testSession}'`)).rows;
+    eq(r.map((x) => [x.device_code, x.test_type, x.end_outcome, x.answer_trials, x.word_trials]), [["DOTS-0030", "answer", "restored", 0, 0]], "run");
+  });
+
   await check("30: runs again without changing anything", async () => {
     const pol = () => as(null, null, `select count(*)::int as n from pg_policies where tablename in
       ('answer_timings','word_button_counts','device_clock_syncs','latency_test_runs','device_commands')`).then((r) => r.rows[0].n);

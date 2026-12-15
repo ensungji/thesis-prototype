@@ -8,6 +8,7 @@
 // original_graded_by / regraded_by / regraded_at (migration 22).
 
 import { supabase } from "./supabase";
+import type { ButtonCounts, TryTiming } from "./latency-report";
 
 export type ReviewAttempt = {
   id: string;
@@ -37,6 +38,7 @@ export type ReviewTry = {
   response_time_ms: number | null;
   created_at: string;
   audio_path: string | null;
+  timing?: TryTiming | null; // answer_timing_metrics (firmware v8.0), null = none
 };
 
 export type ReviewWord = { id: string; word: string; order_index: number };
@@ -57,6 +59,8 @@ export type ReviewData = {
   students: ReviewStudent[];
   attempts: ReviewAttempt[];
   names: Record<string, string>; // profile id → name (re-graders)
+  /** NEXT / BACK / ANSWER counts by "session word id|student id" (firmware v8.0). */
+  buttons: Record<string, ButtonCounts>;
 };
 
 export const ATTEMPT_COLUMNS =
@@ -154,11 +158,16 @@ export function agreementSentence(g: Agreement, who = "the teacher"): string {
 type Result<T> = { data: T; error: null } | { data: null; error: string };
 
 export async function loadReview(sessionId: string): Promise<Result<ReviewData>> {
-  const [s, w, ss, a] = await Promise.all([
+  const [s, w, ss, a, bc] = await Promise.all([
     supabase.from("sessions").select("*").eq("id", sessionId).maybeSingle(),
     supabase.from("session_words").select("id, word, order_index").eq("session_id", sessionId).order("order_index"),
     supabase.from("session_students").select("student_id").eq("session_id", sessionId),
     supabase.from("word_attempts").select(ATTEMPT_COLUMNS).eq("session_id", sessionId),
+    // button counts (firmware v8.0): extra, so an error here just leaves them out
+    supabase
+      .from("word_button_counts")
+      .select("session_word_id, student_id, next_presses, back_presses, edge_presses, page_changes, answer_taps, answer_holds")
+      .eq("session_id", sessionId),
   ]);
   const err = s.error ?? w.error ?? ss.error ?? a.error;
   if (err) return { data: null, error: err.message };
@@ -192,6 +201,7 @@ export async function loadReview(sessionId: string): Promise<Result<ReviewData>>
       students: (st.data ?? []) as ReviewStudent[],
       attempts,
       names,
+      buttons: Object.fromEntries(((bc.data ?? []) as ButtonCounts[]).map((b) => [`${b.session_word_id}|${b.student_id}`, b])),
     },
     error: null,
   };
@@ -206,7 +216,17 @@ export async function loadTries(sessionWordId: string, studentId: string): Promi
     .eq("student_id", studentId)
     .order("attempt_no");
   if (error) return { data: null, error: error.message };
-  return { data: (data ?? []) as ReviewTry[], error: null };
+  const tries = (data ?? []) as ReviewTry[];
+  // Each try's timing (firmware v8.0); none → "Timing —". Never blocks the tries.
+  if (tries.length) {
+    const { data: t } = await supabase
+      .from("answer_timing_metrics")
+      .select("*")
+      .in("answer_attempt_id", tries.map((x) => x.id));
+    const byTry = new Map(((t ?? []) as TryTiming[]).filter((x) => !x.is_test).map((x) => [x.answer_attempt_id as string, x]));
+    for (const x of tries) x.timing = byTry.get(x.id) ?? null;
+  }
+  return { data: tries, error: null };
 }
 
 /** "Done reviewing": sessions.reviewed_at = now (migration 23; finished sessions only). */
