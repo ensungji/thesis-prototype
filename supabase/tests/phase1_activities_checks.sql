@@ -1,4 +1,4 @@
--- Phase 1 (Activities) database checks. See TESTING.md, "Branch feature/activities".
+-- Phase 1 (Activities) database checks. See docs/archive/TESTING-checklist.md, "Branch feature/activities".
 --
 -- Run the WHOLE file at once in the Supabase SQL Editor (after migrations 16–26).
 -- It changes nothing: every test row is made inside one block that is rolled

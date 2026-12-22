@@ -298,3 +298,14 @@ Searched the repo and `C:\Dev` (skipping `node_modules`, `.pio`, `.git`) for dum
 7. **Learner-code UI fix** (H-6): do it in Phase B (needs a new APK) or only document it?
 8. **Team names** for the README and the development log: which names, if any?
 9. **Unmerged remote branches** `origin/Firmware` and `origin/feature/nativewind-config`: delete or keep?
+
+---
+
+## 11. Phase B: decisions and findings added
+
+Decisions (from the team): Wi-Fi password changed at the router, history not rewritten; anon key documented as HANDOVER H-2, firmware unchanged; contributor emails left as is; Add Student placeholder changed to a learner code (`e.g. L01`, letters then digits so it matches the code rule in `student-code.ts`); Claude mentions left as they are; KEEP-PRIVATE files listed in the pull request, nothing outside the repo moved or deleted; `secrets.h.example` and `.env.example` added; flash usage noted in HANDOVER; the 21 October hardware faults were fixed before the defense and are recorded as a risk to check.
+
+Found during Phase B and added to HANDOVER:
+- **H-0:** the base tables (`profiles`, `students`, `sessions`, `word_attempts`, `devices`, `device_commands`, …) are not created by any migration, so the repository can't rebuild the database. Recommended: a schema-only dump as a baseline.
+- **H-15:** `SHARE_KEY` (ESP-NOW Wi-Fi sharing) has a public default in `main.cpp`, and the local `secrets.h` doesn't override it, so a nearby ESP32 using the default can ask a device for the Wi-Fi password. Fix without code changes: set `SHARE_KEY` in `secrets.h` (now in `secrets.h.example`) and rebuild.
+- **H-16:** the setup hotspot password (`SETUP_AP_PASS`) is fixed in the source.
