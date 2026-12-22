@@ -278,7 +278,7 @@ export default function StudentsScreen() {
                 style={styles.sheetInput}
                 value={newName}
                 onChangeText={setNewName}
-                placeholder="e.g. Juan dela Cruz"
+                placeholder="e.g. L01"
                 placeholderTextColor={C.muted}
                 autoFocus
                 autoCapitalize="words"

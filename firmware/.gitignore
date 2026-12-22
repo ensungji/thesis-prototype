@@ -9,4 +9,3 @@ secrets.ini
 
 # v8.0: flash files (contain the device build + Wi-Fi from secrets.h): never commit
 builds/*
-!builds/FLASHING.md

@@ -2,7 +2,7 @@
 
     <code>_<version>_FULL_at_0x0.bin       bootloader + partitions + boot_app0 + app,
                                           flashed at 0x0 (first flash; erases the
-                                          saved Wi-Fi, see builds/FLASHING.md)
+                                          saved Wi-Fi, see docs/FLASHING.md)
     <code>_<version>_UPDATE_at_0x10000.bin  the app only, flashed at 0x10000
                                           (keeps the saved Wi-Fi)
 
