@@ -1,28 +1,40 @@
-# Flashing a DOTS device from the browser
+# Flashing a DOTS device
 
-This guide is for flashing firmware **v8.0** onto a Braille D.O.T.S. device, or putting **v7.9** back, without PlatformIO. You only need a computer with Chrome or Edge and a USB cable.
+There are two ways to put firmware on a Braille D.O.T.S. device:
+
+- **With PlatformIO** (developers): `cd firmware`, then `pio run -e dots1 -t upload` for DOTS-0001 (`dots2`, `dots3` for the others). See the main [README](../README.md#build-and-flash).
+- **From the browser** (no PlatformIO on the flashing computer): build the `.bin` files once, then flash them with Chrome or Edge. This guide covers that way.
 
 > [!WARNING]
 > **Each device has its own files. Never flash one device's file onto another device.**
 > The device code is built into the file. A DOTS-0001 file on the DOTS-0002 box would make it call itself DOTS-0001, and the two devices would get each other's words and answers. Check the device code in the file name against the device before every flash (step 2).
 
 > [!IMPORTANT]
-> These `.bin` files contain the classroom Wi-Fi password. Share them only privately, never in a group chat or a public folder, and delete them when you're done. They are never committed to git.
+> The `.bin` files contain the Wi-Fi name and password from `firmware/include/secrets.h`. Share them only privately, never in a group chat or a public folder, and delete them when you're done. They are never committed to git (`firmware/builds/` is gitignored) and are not part of the handover copy.
 
-## The files
+## Making the files
+
+The repository has no `.bin` files. Make them on a computer with PlatformIO, from `firmware/`, after creating `include/secrets.h` from `include/secrets.h.example`:
+
+```bash
+pio run -e dots1
+python make_flash_files.py --build .pio/build/dots1 --device DOTS-0001 --version v8.0
+```
+
+Use PlatformIO's own Python for the script (it needs `pyserial`, which PlatformIO already has; on Windows: `%USERPROFILE%\.platformio\penv\Scripts\python.exe`). Repeat for `dots2` / `DOTS-0002` and `dots3` / `DOTS-0003`. The files go to `firmware/builds/`, and their SHA-256 hashes are added to `firmware/builds/SHA256SUMS.txt`.
 
 There are two files per device and version. The offset is in the file name.
 
 | File | Flash at | When to use it |
 |---|---|---|
-| `DOTS-000X_v8.0_FULL_at_0x0.bin` | **0x0** | The **first** v8.0 flash, and to repair a device that won't start. **Erases the saved Wi-Fi** (see "After a FULL flash"). |
-| `DOTS-000X_v8.0_UPDATE_at_0x10000.bin` | **0x10000** | Later v8.0 updates. **Keeps the saved Wi-Fi.** |
-| `DOTS-000X_v7.9_FULL_at_0x0.bin` | **0x0** | Rollback to v7.9, if the UPDATE file doesn't work. Erases the saved Wi-Fi. |
-| `DOTS-000X_v7.9_UPDATE_at_0x10000.bin` | **0x10000** | Rollback to v7.9. Keeps the saved Wi-Fi. |
+| `DOTS-000X_v8.0_FULL_at_0x0.bin` | **0x0** | The **first** flash of a board, and to repair a device that won't start. **Erases the saved Wi-Fi** (see "After a FULL flash"). |
+| `DOTS-000X_v8.0_UPDATE_at_0x10000.bin` | **0x10000** | Later updates of the same firmware line. **Keeps the saved Wi-Fi.** |
 
 `X` is 1, 2 or 3. A FULL file always goes at **0x0**; an UPDATE file always goes at **0x10000**. Wrong offset = the device won't start; nothing is damaged, just flash again with the right offset.
 
-Roll out **one device first**. Keep the second device on v7.9 until the first one passes the bench test (`docs/firmware-v8-bench-test.md`).
+To go back to an older version, check out its tag (for example `git checkout v7.9`), make its files the same way, and flash its UPDATE file (or its FULL file if the device doesn't start). Older firmware works with the current server: v7.9 grades as before, it just sends no timing data.
+
+When you change the firmware, roll it out on **one device first** and keep the others on the old version until it passes a bench test. [archive/firmware-v8-bench-test.md](archive/firmware-v8-bench-test.md) is the one used for v8.0 and is a good model.
 
 ## What you need
 
@@ -54,29 +66,22 @@ Roll out **one device first**. Keep the second device on v7.9 until the first on
    [DEV] Pairing code: DOTS-0001
    ```
 
-   For a rollback, the first line says **v7.9** and there is no `[BOOT] Firmware` line.
+   Firmware older than v8.0 has no `[BOOT] Firmware` line.
 8. Switch the solenoid power back on.
 
 ## After a FULL flash: the Wi-Fi
 
 A FULL file erases the saved Wi-Fi. The device then finds a network by itself, in this order:
 
-1. The Wi-Fi built into the firmware (if it's the classroom network, it just connects).
-2. **Another DOTS device nearby.** Keep the second device **switched on, connected and within a few metres** while the flashed one starts. It hands over its Wi-Fi over ESP-NOW. The flashed device plays a short two-tone "asking" sound and the console shows `[SHARE] Got Wi-Fi ... from a nearby DOTS device`.
-3. If neither works within about a minute, it opens its own Wi-Fi hotspot, **`DOTS-000X-SETUP`** (password `dots1234`). Join it with a phone, pick the classroom Wi-Fi, and type its password. The page closes after 5 minutes and tries again.
+1. The Wi-Fi from `secrets.h` built into the firmware (`WIFI_SSID`, then `BACKUP_SSID` if set).
+2. **Another DOTS device nearby.** Keep a second device **switched on, connected and within a few metres** while the flashed one starts. It hands over its Wi-Fi over ESP-NOW, encrypted with `SHARE_KEY` (both devices must be built with the same one). The flashed device plays a short two-tone "asking" sound and the console shows `[SHARE] Got Wi-Fi ... from a nearby DOTS device`.
+3. If neither works within about a minute, it opens its own Wi-Fi hotspot, **`DOTS-000X-SETUP`** (password `SETUP_AP_PASS` in `main.cpp`). Join it with a phone, pick the classroom Wi-Fi, and type its password. The page closes after 5 minutes and tries again. Holding NEXT + BACK for 3 s while powering on opens the setup page directly.
 
 An UPDATE file keeps the saved Wi-Fi, so none of this happens.
 
-## Rolling back to v7.9
+## Useful console lines after flashing
 
-Flash the same device's **v7.9 UPDATE** file at **0x10000**, as in the steps above. It keeps the Wi-Fi. If the device still doesn't start, flash its **v7.9 FULL** file at **0x0** and follow "After a FULL flash".
-
-Rolling back changes nothing on the server: v7.9 grades exactly as before, it just sends no timing.
-
-## What to copy back after flashing
-
-Copy these console lines into the bench test notes:
-
-- the `[BOOT] Firmware ...` line;
+- the `[BOOT] Firmware ...` line (version and device code);
+- `[BOOT] Last restart: ...` (why the last restart happened: `WATCHDOG`, `CRASH` or `BROWNOUT` need a look);
 - the `[MEM] free ..., largest block ...` lines (the one marked `end of setup`, and a few of the ones that come every minute);
 - every `[CLK] ...` line (the clock sync results).

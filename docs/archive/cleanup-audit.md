@@ -107,7 +107,7 @@ How it was done: `git grep` across every commit for JWTs, Groq `gsk_` keys, Supa
 | Survey respondents | none found in the repo | n/a | n/a |
 | **Voice recordings** | none in the repo. `C:\Dev\cat.m4a`, `dog.m4a`, `silence.m4a`, `spellcat.m4a` sit next to the repo | Recorded voices (whose isn't known). | KEEP-PRIVATE. Not on the USB. |
 | Learner names / teacher logins / recordings in the **database dump** | `backups/…2347.dump` | Contains every table (profiles with teacher emails, students, attempts with audio paths). | KEEP-PRIVATE. |
-| `Braille_DOTS_Test_Results.xlsx` | named in `HANDOFF.md:4`, **not in the repo or in `C:\Dev`** | Test results + bug list. May hold names. | **Question:** where is it? Check it before it goes on the USB. |
+| `Braille_DOTS_Test_Results.xlsx` | named in `HANDOFF.md:4`, **not in the repo or in `C:\Dev`** | Test results + bug list. May hold names. | **Phase B decision:** file lost; results are in Supabase and the thesis paper. |
 
 No real learner name was found in any tracked file.
 
@@ -280,7 +280,7 @@ Searched the repo and `C:\Dev` (skipping `node_modules`, `.pio`, `.git`) for dum
 | `mobile/**/*.bak2…bak10` (12 files) | 3-165 KB | No (gitignored; `.bak2`-`.bak6` of `[id].tsx` were committed and later deleted) | Old copies of app source code. No secrets (scanned). | Remove locally. |
 | `mobile/app-example/` | n/a | No | Expo template | Remove locally. |
 | `supabase/.temp/` | small | No | Supabase CLI link data | Keep locally; never ship. |
-| `Braille_DOTS_Test_Results.xlsx` | n/a | No, and **not found in `C:\Dev`** | Test results + bug list | **Question:** where is it? Check for names before sharing. |
+| `Braille_DOTS_Test_Results.xlsx` | n/a | No, and **not found in `C:\Dev`** | Test results + bug list | **Phase B decision:** file lost; results are in Supabase and the thesis paper. |
 | CSV / PDF exports (`dots-logs-*.csv`, `dots-student-*.csv`, session PDFs) | n/a | None found | (made on phones, shared from the app) | Look in the phones' Downloads / Drive; KEEP-PRIVATE if they hold learner data. |
 
 **USB recommendation:** make the USB copy from a fresh `git clone` of `main` after Phase B (or `git archive`), not by copying `C:\Dev\thesis-prototype`. A clone can't contain any of the gitignored files above. Add a `secrets.h.example` and `.env.example` so the copy can be built.
@@ -292,7 +292,7 @@ Searched the repo and `C:\Dev` (skipping `node_modules`, `.pio`, `.git`) for dum
 1. **Wi-Fi:** will you change the classroom Wi-Fi password? (Recommended before the repo is shown at the conference.) Do you want the history rewritten as well? That is a separate decision, and you said not to rewrite history unless you ask.
 2. **Claude mentions** (section 5): keep, reword or remove the 3 doc mentions? Leave the 84 commit trailers as they are (changing them is a history rewrite)?
 3. **Author emails** in history (0.3): accept as is?
-4. **`Braille_DOTS_Test_Results.xlsx`**: where is it, and should its results go into the development log?
+4. **`Braille_DOTS_Test_Results.xlsx`**: where is it, and should its results go into the development log? **Answer (Phase B): file lost; results are in Supabase and the thesis paper.**
 5. **Hardware status** (H-11): were cells 1-3 and the weak dots fixed before the defense?
 6. **`super-processor`**: will you delete it in the Supabase dashboard? (This audit doesn't touch Supabase.)
 7. **Learner-code UI fix** (H-6): do it in Phase B (needs a new APK) or only document it?
